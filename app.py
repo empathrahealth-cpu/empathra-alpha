@@ -1,0 +1,409 @@
+"""Empathra's fictional-practice workflow. Start with python app.py."""
+import base64
+import hashlib
+import hmac
+import html
+import os
+import re
+import secrets
+from itertools import groupby
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parent
+PROVIDERS = {
+    "maria": ("Maria Rivera, LCSW", "Anxiety, burnout, life transitions", "Aetna · Self-pay", "Aetna"),
+    "james": ("James Chen, LMHC", "Relationships, couples, life transitions", "Cigna · Self-pay", "Cigna"),
+    "sarah": ("Sarah Williams, LPC", "Grief, anxiety, depression", "Blue Cross · Self-pay", "Blue Cross"),
+}
+SCENARIOS = {
+    "routine": ("New client · ready to book", "Jamie Brooks", "Anxiety", "Aetna"),
+    "review": ("New client · fit review", "Alex Morgan", "Relationships", "Cigna"),
+    "existing": ("Existing client · reschedule", "Casey Reed", "Existing appointment", "Blue Cross"),
+    "handoff": ("Scripted urgent handoff", "Taylor Ellis", "Practice escalation requested", "—"),
+}
+STATUS = {
+    "intake": "Intake link ready", "review": "Awaiting review", "ready": "Ready to book",
+    "booked": "Booked", "declined": "Needs follow-up", "handoff": "Needs staff handoff",
+    "acknowledged": "Handoff acknowledged",
+}
+
+
+@contextmanager
+def database():
+    connection = sqlite3.connect(os.environ.get("EMPATHRA_DB", str(ROOT / "alpha.sqlite3")))
+    connection.row_factory = sqlite3.Row
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def initialize():
+    with database() as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS requests (
+                id TEXT PRIMARY KEY, session TEXT NOT NULL, scenario TEXT NOT NULL,
+                state TEXT NOT NULL, provider TEXT, slot TEXT, booked_at TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS occupied_slot
+            ON requests(session, provider, slot) WHERE state = 'booked';
+        """)
+
+
+def slots():
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    weekdays = (today + timedelta(days=offset) for offset in range(1, 8))
+    return [f"{day.isoformat()}T{hour}" for day in weekdays if day.weekday() < 5
+            for hour in ("10:00", "14:00")]
+
+
+def display_slot(value):
+    return datetime.fromisoformat(value).strftime("%a, %b %d · %I:%M %p ET")
+
+
+def esc(value):
+    return html.escape(str(value), quote=True)
+
+
+def form(action, label, hidden="", css=""):
+    return (f'<form method="post" action="{action}">{hidden}'
+            f'<button class="{css}">{label}</button></form>')
+
+
+def field(name, value):
+    return f'<input type="hidden" name="{name}" value="{esc(value)}">'
+
+
+def card(title, body, eyebrow=""):
+    kicker = f'<p class="eyebrow">{eyebrow}</p>' if eyebrow else ""
+    return f'<section class="card">{kicker}<h2>{title}</h2>{body}</section>'
+
+
+def page(title, body, intro="", *, view="calls", step=None):
+    description = f'<p class="lede">{intro}</p>' if intro else ""
+    logo = '<a class="brand" href="/"><img src="/assets/empathra-logo.png" alt="Empathra"></a>'
+    shell = f'<header class="patient-header">{logo}<a href="/queue">Practice queue</a></header>'
+    progress = ""
+    if view == "patient" and step is not None:
+        stages = ("Counselor", "Practice review", "Appointment")
+        items = "".join(f'<li{" aria-current=step" if index == step else ""}>{label}</li>'
+                        for index, label in enumerate(stages))
+        progress = f'<ol class="progress" aria-label="Intake progress">{items}</ol>'
+    if view != "patient":
+        dashboard_current = ' aria-current="page"' if view == "dashboard" else ""
+        schedule_current = ' aria-current="page"' if view == "schedule" else ""
+        calls_current = ' aria-current="page"' if view == "calls" else ""
+        shell = f"""
+<aside class="sidebar">{logo}
+  <nav aria-label="Practice navigation">
+    <a href="/queue"{dashboard_current}>Dashboard</a>
+    <a href="/scheduling"{schedule_current}>Scheduling</a>
+    <a href="/"{calls_current}>Call scenarios</a>
+  </nav>
+</aside>
+<header class="workspace-header">
+  <span>Willow Creek Therapy</span>
+  <div class="profile"><div><strong>S. Freud</strong><small>Practice Admin</small></div>
+    <span class="avatar" aria-hidden="true">SF</span></div>
+</header>"""
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title} | Empathra Alpha</title><link rel="stylesheet" href="/style.css">
+<link rel="icon" href="/assets/empathra-mark.png"></head>
+<body class="{view}">
+{shell}
+<main>{progress}<h1>{title}</h1>{description}{body}</main>
+<footer>Empathra alpha · Fictional practice · Simulated calls and texts</footer>
+</body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def session(self):
+        cookie = SimpleCookie()
+        cookie.load(self.headers.get("Cookie", ""))
+        existing = cookie.get("empathra_demo")
+        if existing and re.fullmatch(r"[a-f0-9]{48}", existing.value):
+            return existing.value
+        return secrets.token_hex(24)
+
+    def reply(self, body, code=200, mime="text/html; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", mime)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'")
+        self.send_header("Set-Cookie", f"empathra_demo={self.demo}; Path=/; HttpOnly; SameSite=Strict")
+        self.end_headers()
+        self.wfile.write(body.encode() if isinstance(body, str) else body)
+
+    def redirect(self, path):
+        self.send_response(303)
+        self.send_header("Location", path)
+        self.send_header("Set-Cookie", f"empathra_demo={self.demo}; Path=/; HttpOnly; SameSite=Strict")
+        self.end_headers()
+
+    def error_page(self, message, code):
+        self.reply(page("Check this request", f"<p>{message}</p><p><a href='/'>Back to scenarios</a></p>"), code)
+
+    def do_GET(self):
+        self.demo = self.session()
+        path = urlsplit(self.path).path
+        if path == "/style.css":
+            return self.reply((ROOT / "style.css").read_text(), mime="text/css")
+        if re.fullmatch(r"/assets/(empathra-logo|empathra-mark|maria|james|sarah)\.png", path):
+            return self.reply((ROOT / path.lstrip("/")).read_bytes(), mime="image/png")
+        if path == "/":
+            descriptions = [
+                "Capture intake, select a counselor, and confirm an appointment.",
+                "Route a fit question for provider review, then release booking on approval.",
+                "Move an existing visit and release the original time.",
+                "Create a staff task and acknowledge the handoff.",
+            ]
+            cards = "".join(card(data[0], f"<p>{description}</p>" +
+                                 form("/start", "Run scenario", field("scenario", key)))
+                            for (key, data), description in zip(SCENARIOS.items(), descriptions))
+            return self.reply(page("From first call to next step", f"<div class='grid'>{cards}</div>",
+                                   "Run a call scenario and follow it through intake, review, or scheduling."))
+        with database() as db:
+            if path == "/queue":
+                rows = db.execute("SELECT * FROM requests WHERE session = ? ORDER BY rowid DESC",
+                                  (self.demo,)).fetchall()
+                return self.reply(self.queue(rows))
+            if path == "/scheduling":
+                rows = db.execute(
+                    "SELECT * FROM requests WHERE session = ? AND state = 'booked' ORDER BY slot",
+                    (self.demo,)).fetchall()
+                return self.reply(self.schedule(rows))
+            match = re.fullmatch(r"/request/([a-f0-9]{32})", path)
+            if match:
+                row = db.execute("SELECT * FROM requests WHERE id = ? AND session = ?",
+                                 (match[1], self.demo)).fetchone()
+                if row:
+                    return self.reply(self.request_page(db, row))
+        self.error_page("This request could not be found.", 404)
+
+    def queue(self, rows):
+        cards = []
+        for row in rows:
+            _, name, need, insurance = SCENARIOS[row["scenario"]]
+            path = f'/request/{row["id"]}'
+            detail = f"<p>{need} · {insurance}</p>"
+            if row["provider"]:
+                detail += f'<p>{PROVIDERS[row["provider"]][0]}</p>'
+            if row["slot"]:
+                detail += f'<p>{display_slot(row["slot"])}</p>'
+            if row["state"] == "review":
+                detail += ('<div class="actions">' + form(path + "/approve", "Approve") +
+                           form(path + "/decline", "Decline", css="secondary") + "</div>")
+            if row["state"] == "handoff":
+                detail += form(path + "/acknowledge", "Acknowledge handoff")
+            detail += f"<p><a href='{path}'>Open caller view</a></p>"
+            cards.append(card(name, detail, STATUS[row["state"]]))
+        body = '<div class="grid">' + "".join(cards) + "</div>" if cards else "<p>No intake requests yet.</p>"
+        metrics = (
+            ("Intake requests", len(rows), "blue"),
+            ("Appointments booked", sum(row["state"] == "booked" for row in rows), "green"),
+            ("Awaiting review", sum(row["state"] == "review" for row in rows), "purple"),
+            ("Needs attention", sum(row["state"] in {"declined", "handoff"} for row in rows), "orange"),
+        )
+        summary = "".join(f'<div class="metric {color}"><span>{label}</span><strong>{count}</strong></div>'
+                          for label, count, color in metrics)
+        content = f'<div class="metrics">{summary}</div><h2 class="section-heading">Practice queue</h2>{body}'
+        return page("Practice dashboard", content,
+                    "Review intake requests, see bookings, and acknowledge handoffs.", view="dashboard")
+
+    def schedule(self, rows):
+        days = []
+        for date, appointments in groupby(rows, key=lambda row: row["slot"][:10]):
+            items = []
+            for row in appointments:
+                name = SCENARIOS[row["scenario"]][1]
+                provider = PROVIDERS[row["provider"]][0]
+                time = datetime.fromisoformat(row["slot"]).strftime("%I:%M %p ET")
+                items.append(f'<li class="appointment"><time>{time}</time>'
+                             f'<div><strong>{name}</strong><span>{provider}</span></div>'
+                             f'<a href="/request/{row["id"]}">View appointment</a></li>')
+            label = datetime.fromisoformat(date).strftime("%A, %B %d")
+            days.append(card(label, '<ul class="appointment-list">' + "".join(items) + "</ul>"))
+        empty = '<p>No appointments booked yet. <a href="/">Run a call scenario</a> to book one.</p>'
+        return page("Scheduling", '<div class="schedule-days">' + ("".join(days) or empty) + "</div>",
+                    "Confirmed appointments for this demo practice. All times are Eastern.", view="schedule")
+
+    def request_page(self, db, row):
+        _, name, need, insurance = SCENARIOS[row["scenario"]]
+        state = row["state"]
+        path = f'/request/{row["id"]}'
+        if state == "intake":
+            providers = []
+            for key, (provider, specialties, payment, plan) in PROVIDERS.items():
+                available = plan == insurance
+                caption = "Listed plan match" if available else "Self-pay option"
+                display_name, credentials = provider.split(", ")
+                profile = (f'<div class="provider-profile"><img src="/assets/{key}.png" alt="">'
+                           f'<div><h2>{display_name}</h2><strong>{credentials}</strong>'
+                           f'<p>{specialties}</p></div></div>')
+                payment_tags = "".join(f'<span>{option}</span>' for option in payment.split(" · "))
+                providers.append(f'<section class="card"><p class="eyebrow">{caption}</p>{profile}'
+                                 f'<div class="payment-tags">{payment_tags}</div>' +
+                                 form(path + "/choose", "Select counselor", field("provider", key)) + "</section>")
+            body = ("<p class='notice'>Simulated SMS · Your counselor selection link is open. "
+                    "Listed plans are subject to verification.</p><div class='grid'>" +
+                    "".join(providers) + "</div>")
+            return page("Choose a counselor", body, f"{name} · {need} · {insurance}", view="patient", step=0)
+        if state in {"ready", "booked"}:
+            provider = PROVIDERS[row["provider"]][0]
+            occupied = {record["slot"] for record in db.execute(
+                "SELECT slot FROM requests WHERE session = ? AND provider = ? AND state = 'booked'",
+                (self.demo, row["provider"]))}
+            choices = []
+            for date, times in groupby((slot for slot in slots() if slot not in occupied),
+                                       key=lambda slot: slot[:10]):
+                label = datetime.fromisoformat(date).strftime("%A, %B %d")
+                options = "".join(f'<label class="slot-option"><input type="radio" name="slot" required '
+                                  f'value="{slot}"><span>{datetime.fromisoformat(slot):%I:%M %p}</span></label>'
+                                  for slot in times)
+                choices.append(f'<div class="slot-day"><h3>{label}</h3><div class="slot-grid">{options}</div></div>')
+            body = f"<p>{provider}</p>"
+            if state == "booked":
+                body += (f'<p class="notice">Simulated SMS · Your appointment is confirmed for '
+                         f'{display_slot(row["slot"])}.</p>')
+            label = "Reschedule appointment" if state == "booked" else "Confirm appointment"
+            if choices:
+                body += (f'<form method="post" action="{path}/book">'
+                         f'<fieldset class="slot-picker"><legend>Available appointments · Eastern time</legend>'
+                         f'{"".join(choices)}</fieldset>{field("previous", row["slot"] or "")}'
+                         f'<button>{label}</button></form>')
+            else:
+                body += "<p>No demo appointments are available.</p>"
+            return page(STATUS[state], card(name, body), view="patient", step=2)
+        messages = {
+            "review": "Your counselor request is in the practice queue. Booking opens after approval.",
+            "declined": "The practice will follow up about another option.",
+            "handoff": "A task is waiting for the practice to acknowledge in this scripted scenario.",
+            "acknowledged": "The practice acknowledged the simulated handoff.",
+        }
+        return page(STATUS[state], card(name, f'<p>{messages[state]}</p>'),
+                    view="patient", step=1 if state in {"review", "declined"} else None)
+
+    def do_POST(self):
+        self.demo = self.session()
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 <= size <= 4096:
+                return self.error_page("Invalid form size.", 400)
+            data = parse_qs(self.rfile.read(size).decode(), max_num_fields=64, keep_blank_values=True)
+        except (ValueError, UnicodeError):
+            return self.error_page("Invalid form.", 400)
+        path = urlsplit(self.path).path
+        if path == "/twilio/voice":
+            return self.twilio_voice(data)
+        try:
+            with database() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if path == "/start":
+                    destination = self.start(db, data.get("scenario", [""])[0])
+                else:
+                    match = re.fullmatch(r"/request/([a-f0-9]{32})/(choose|approve|decline|book|acknowledge)", path)
+                    destination = self.change(db, match[1], match[2], data) if match else None
+        except sqlite3.IntegrityError:
+            return self.error_page("That slot was just taken. Go back and pick another time.", 409)
+        if destination:
+            return self.redirect(destination)
+        self.error_page("That action is unavailable. Refresh the request and try again.", 409)
+
+    def twilio_voice(self, data):
+        url = os.environ.get("EMPATHRA_TWILIO_VOICE_URL", "")
+        token = os.environ.get("TWILIO_AUTH_TOKEN", "")
+        number = os.environ.get("EMPATHRA_TWILIO_NUMBER", "")
+        if not url.startswith("https://") or not token or not number:
+            return self.reply("Voice webhook is disabled.", 503, "text/plain; charset=utf-8")
+
+        parameters = "".join(key + value for key in sorted(data) for value in sorted(set(data[key])))
+        digest = hmac.new(token.encode(), (url + parameters).encode(), hashlib.sha1).digest()
+        expected = base64.b64encode(digest).decode("ascii")
+        signature = self.headers.get("X-Twilio-Signature", "").encode()
+        if (not hmac.compare_digest(expected.encode(), signature)
+                or data.get("To") != [number] or data.get("Direction") != ["inbound"]):
+            return self.reply("Forbidden.", 403, "text/plain; charset=utf-8")
+
+        return self.reply(
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Response><Say>You have reached the Empathra alpha test line. '
+            'Your inbound call connected successfully. Thank you for testing.</Say>'
+            '<Hangup/></Response>',
+            mime="text/xml; charset=utf-8",
+        )
+
+    def start(self, db, scenario):
+        if scenario not in SCENARIOS:
+            return None
+        request_id = secrets.token_hex(16)
+        state = "intake"
+        provider = slot = None
+        if scenario == "handoff":
+            state = "handoff"
+        if scenario == "existing":
+            provider = "sarah"
+            occupied = {row["slot"] for row in db.execute(
+                "SELECT slot FROM requests WHERE session = ? AND provider = ? AND state = 'booked'",
+                (self.demo, provider))}
+            slot = next((value for value in slots() if value not in occupied), None)
+            if slot is None:
+                return None
+            state = "booked"
+        db.execute("INSERT INTO requests (id, session, scenario, state, provider, slot) VALUES (?, ?, ?, ?, ?, ?)",
+                   (request_id, self.demo, scenario, state, provider, slot))
+        return f"/request/{request_id}"
+
+    def change(self, db, request_id, action, data):
+        row = db.execute("SELECT * FROM requests WHERE id = ? AND session = ?",
+                         (request_id, self.demo)).fetchone()
+        if row is None:
+            return None
+        state = row["state"]
+        destination = f"/request/{request_id}"
+        if action == "choose" and state == "intake":
+            provider = data.get("provider", [""])[0]
+            if provider not in PROVIDERS:
+                return None
+            plan = SCENARIOS[row["scenario"]][3]
+            next_state = "ready" if row["scenario"] == "routine" and PROVIDERS[provider][3] == plan else "review"
+            db.execute("UPDATE requests SET provider = ?, state = ? WHERE id = ?",
+                       (provider, next_state, request_id))
+            return destination
+        transitions = {
+            ("review", "approve"): "ready", ("review", "decline"): "declined",
+            ("handoff", "acknowledge"): "acknowledged",
+        }
+        next_state = transitions.get((state, action))
+        if next_state:
+            db.execute("UPDATE requests SET state = ? WHERE id = ?", (next_state, request_id))
+            return "/queue"
+        if action == "book" and state in {"ready", "booked"}:
+            slot = data.get("slot", [""])[0]
+            previous = data.get("previous", [""])[0]
+            if slot == row["slot"]:
+                return destination
+            if slot not in slots() or previous != (row["slot"] or ""):
+                return None
+            db.execute("UPDATE requests SET slot = ?, state = 'booked', booked_at = CURRENT_TIMESTAMP WHERE id = ?",
+                       (slot, request_id))
+            return destination
+        return None
+
+
+if __name__ == "__main__":
+    initialize()
+    host = os.environ.get("EMPATHRA_HOST", "127.0.0.1")
+    port = int(os.environ.get("PORT", "8000"))
+    print(f"Empathra alpha listening on http://{host}:{port}", flush=True)
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
