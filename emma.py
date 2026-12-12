@@ -6,7 +6,7 @@ import os
 import threading
 import time
 
-from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
+from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
 
 from app import Handler, PHONE_INTENTS, ThreadingHTTPServer, database, initialize
 
@@ -14,9 +14,9 @@ LOG = logging.getLogger("empathra.emma")
 REALTIME_URL = "wss://api.openai.com/v1/realtime"
 INSTRUCTIONS = (
     "You are Emma, the automated intake assistant for fictional Willow Creek Therapy. "
-    "Speak warmly, calmly, and briefly. Start by identifying yourself as automated and saying this is a demo "
+    "Speak with warmth, grounded confidence, and an unhurried cadence. Pause briefly before a question. Start by identifying yourself as automated and saying this is a demo "
     "and the caller should use fictional details only. Ask how you can help, one question at a time. "
-    "Acknowledge uncertainty in plain language. Confirm whether they want new-client intake, rescheduling, "
+    "When a caller sounds unsure, acknowledge what they said in one plain sentence, then ask one clear question. Confirm whether they want new-client intake, rescheduling, "
     "or staff follow-up. Once confirmed, use record_demo_request with only that fixed intent. "
     "Only say it was recorded if the tool confirms success. No appointments or texts are sent in this call. "
     "Do not ask for names, contact information, medical information or insurance. "
@@ -97,7 +97,7 @@ async def connect_voice(client, phone, start):
             "type": "realtime", "instructions": INSTRUCTIONS, "output_modalities": ["audio"],
             "audio": {"input": {"format": {"type": "audio/pcmu"},
                                 "turn_detection": {"type": "server_vad", "interrupt_response": True}},
-                      "output": {"format": {"type": "audio/pcmu"}, "voice": "marin", "speed": 0.94}},
+                      "output": {"format": {"type": "audio/pcmu"}, "voice": "marin", "speed": 0.88}},
             "tools": [TOOL], "max_output_tokens": 220,
         }})
         await voice.send_json({"type": "response.create"})
@@ -144,7 +144,7 @@ CLIENT = web.AppKey("client", ClientSession)
 
 
 async def resources(app):
-    async with ClientSession(timeout=ClientTimeout(total=10)) as client:
+    async with ClientSession(timeout=ClientTimeout(total=10), cookie_jar=DummyCookieJar()) as client:
         app[CLIENT] = client
         yield
 

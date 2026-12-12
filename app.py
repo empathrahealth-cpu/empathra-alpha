@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
+FIGMA_CALLER = ROOT / "figma-caller" / "dist"
 PROVIDERS = {
     "maria": ("Maria Rivera, LCSW", "Anxiety, burnout, life transitions", "Aetna · Self-pay", "Aetna"),
     "james": ("James Chen, LMHC", "Relationships, couples, life transitions", "Cigna · Self-pay", "Cigna"),
@@ -58,6 +59,9 @@ def initialize():
             CREATE TABLE IF NOT EXISTS phone_calls (
                 call_sid TEXT PRIMARY KEY, grant TEXT NOT NULL, expires INTEGER NOT NULL,
                 connected INTEGER NOT NULL DEFAULT 0, intent TEXT
+            );
+            CREATE TABLE IF NOT EXISTS phone_intake_links (
+                call_sid TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE
             );
             CREATE UNIQUE INDEX IF NOT EXISTS occupied_slot
             ON requests(session, provider, slot) WHERE state = 'booked';
@@ -146,7 +150,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; img-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'")
+                         "default-src 'none'; img-src 'self'; script-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'")
         self.send_header("Set-Cookie", f"empathra_demo={self.demo}; Path=/; HttpOnly; SameSite=Strict")
         self.end_headers()
         self.wfile.write(body.encode() if isinstance(body, str) else body)
@@ -163,6 +167,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.demo = self.session()
         path = urlsplit(self.path).path
+        if re.fullmatch(r"/figma-caller/assets/[a-zA-Z0-9_.-]+\.(js|css)", path):
+            asset = FIGMA_CALLER / "assets" / path.rsplit("/", 1)[1]
+            if asset.is_file():
+                mime = "text/javascript" if asset.suffix == ".js" else "text/css"
+                return self.reply(asset.read_bytes(), mime=mime)
+            return self.error_page("This asset could not be found.", 404)
         if path == "/style.css":
             return self.reply((ROOT / "style.css").read_text(), mime="text/css")
         if re.fullmatch(r"/assets/(empathra-logo|empathra-mark|maria|james|sarah)\.png", path):
@@ -184,7 +194,11 @@ class Handler(BaseHTTPRequestHandler):
                 rows = db.execute("SELECT * FROM requests WHERE session = ? ORDER BY rowid DESC",
                                   (self.demo,)).fetchall()
                 phone = db.execute(
-                    "SELECT intent FROM phone_calls WHERE intent IS NOT NULL ORDER BY rowid DESC LIMIT 20"
+                    """SELECT calls.call_sid, calls.intent, requests.id, requests.session, requests.state, requests.slot
+                       FROM phone_calls AS calls
+                       LEFT JOIN phone_intake_links AS links ON links.call_sid = calls.call_sid
+                       LEFT JOIN requests ON requests.id = links.request_id
+                       WHERE calls.intent IS NOT NULL ORDER BY calls.rowid DESC LIMIT 20"""
                 ).fetchall()
                 return self.reply(self.queue(rows, phone))
             if path == "/scheduling":
@@ -228,8 +242,23 @@ class Handler(BaseHTTPRequestHandler):
                           for label, count, color in metrics)
         content = f'<div class="metrics">{summary}</div><h2 class="section-heading">Practice queue</h2>{body}'
         if phone:
-            entries = "".join(f'<li>{PHONE_INTENTS[row["intent"]]}</li>' for row in phone)
-            content += card("Emma phone requests", f"<ul>{entries}</ul>", "Fictional test calls")
+            entries = []
+            for row in phone:
+                label = PHONE_INTENTS[row["intent"]]
+                if row["id"] is None and row["intent"] in {"new_client", "reschedule"}:
+                    detail = form("/phone-intake", "Open caller flow", field("call_sid", row["call_sid"]))
+                elif row["id"] and row["session"] == self.demo:
+                    status = STATUS[row["state"]]
+                    time_label = f' · {display_slot(row["slot"])}' if row["slot"] else ""
+                    detail = f'<a href="/request/{row["id"]}">{status}</a>{time_label}'
+                elif row["id"]:
+                    detail = STATUS[row["state"]]
+                else:
+                    detail = "Needs staff follow-up"
+                entries.append(f'<li class="appointment"><strong>{label}</strong><div>{detail}</div></li>')
+            content += card("Emma phone requests",
+                            '<ul class="appointment-list">' + "".join(entries) + "</ul>",
+                            "Fictional test calls")
         return page("Practice dashboard", content,
                     "Review intake requests, see bookings, and acknowledge handoffs.", view="dashboard")
 
@@ -255,6 +284,9 @@ class Handler(BaseHTTPRequestHandler):
         state = row["state"]
         path = f'/request/{row["id"]}'
         if state == "intake":
+            phone = db.execute("SELECT 1 FROM phone_intake_links WHERE request_id = ?", (row["id"],)).fetchone()
+            if phone and (FIGMA_CALLER / "index.html").is_file():
+                return (FIGMA_CALLER / "index.html").read_text().replace("EMPATHRA_REQUEST_ID", row["id"])
             providers = []
             for key, (provider, specialties, payment, plan) in PROVIDERS.items():
                 available = plan == insurance
@@ -323,6 +355,8 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("BEGIN IMMEDIATE")
                 if path == "/start":
                     destination = self.start(db, data.get("scenario", [""])[0])
+                elif path == "/phone-intake":
+                    destination = self.open_phone_intake(db, data.get("call_sid", [""])[0])
                 else:
                     match = re.fullmatch(r"/request/([a-f0-9]{32})/(choose|approve|decline|book|acknowledge)", path)
                     destination = self.change(db, match[1], match[2], data) if match else None
@@ -371,6 +405,23 @@ class Handler(BaseHTTPRequestHandler):
             '<Hangup/></Response>',
             mime="text/xml; charset=utf-8",
         )
+
+    def open_phone_intake(self, db, call_sid):
+        call = db.execute("SELECT intent FROM phone_calls WHERE call_sid = ?", (call_sid,)).fetchone()
+        if call is None or call["intent"] not in {"new_client", "reschedule"}:
+            return None
+        linked = db.execute(
+            """SELECT requests.id, requests.session FROM phone_intake_links
+               JOIN requests ON requests.id = phone_intake_links.request_id WHERE call_sid = ?""",
+            (call_sid,)).fetchone()
+        if linked:
+            return f'/request/{linked["id"]}' if linked["session"] == self.demo else None
+        scenario = "routine" if call["intent"] == "new_client" else "existing"
+        destination = self.start(db, scenario)
+        if destination:
+            db.execute("INSERT INTO phone_intake_links(call_sid, request_id) VALUES (?, ?)",
+                       (call_sid, destination.rsplit("/", 1)[1]))
+        return destination
 
     def start(self, db, scenario):
         if scenario not in SCENARIOS:
