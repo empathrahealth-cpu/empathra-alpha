@@ -63,6 +63,10 @@ def initialize():
             CREATE TABLE IF NOT EXISTS phone_intake_links (
                 call_sid TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE
             );
+            CREATE TABLE IF NOT EXISTS phone_texts (
+                call_sid TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
+                expires INTEGER NOT NULL, status TEXT NOT NULL
+            );
             CREATE UNIQUE INDEX IF NOT EXISTS occupied_slot
             ON requests(session, provider, slot) WHERE state = 'booked';
         """)
@@ -136,6 +140,10 @@ def page(title, body, intro="", *, view="calls", step=None):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code="-", size="-"):
+        line = re.sub(r"/handoff/[^\s]+", "/handoff/[redacted]", self.requestline)
+        self.log_message('"%s" %s %s', line, str(code), str(size))
+
     def session(self):
         cookie = SimpleCookie()
         cookie.load(self.headers.get("Cookie", ""))
@@ -173,6 +181,11 @@ class Handler(BaseHTTPRequestHandler):
                 mime = "text/javascript" if asset.suffix == ".js" else "text/css"
                 return self.reply(asset.read_bytes(), mime=mime)
             return self.error_page("This asset could not be found.", 404)
+        handoff = re.fullmatch(r"/handoff/([a-zA-Z0-9_-]{43})", path)
+        if handoff:
+            return self.reply(page("Continue with Empathra",
+                                   card("Willow Creek Therapy", form(path, "Open my request")),
+                                   "Fictional demo. Use sample information only.", view="patient"))
         if path == "/style.css":
             return self.reply((ROOT / "style.css").read_text(), mime="text/css")
         if re.fullmatch(r"/assets/(empathra-logo|empathra-mark|maria|james|sarah)\.png", path):
@@ -194,7 +207,9 @@ class Handler(BaseHTTPRequestHandler):
                 rows = db.execute("SELECT * FROM requests WHERE session = ? ORDER BY rowid DESC",
                                   (self.demo,)).fetchall()
                 phone = db.execute(
-                    """SELECT calls.call_sid, calls.intent, requests.id, requests.session, requests.state, requests.slot
+                    """SELECT calls.call_sid, calls.intent, requests.id, requests.session, requests.state, requests.slot,
+                              EXISTS(SELECT 1 FROM phone_texts AS texts WHERE texts.call_sid = calls.call_sid
+                                     AND texts.status IN ('sending', 'queued') AND texts.expires >= unixepoch()) AS text_pending
                        FROM phone_calls AS calls
                        LEFT JOIN phone_intake_links AS links ON links.call_sid = calls.call_sid
                        LEFT JOIN requests ON requests.id = links.request_id
@@ -245,7 +260,9 @@ class Handler(BaseHTTPRequestHandler):
             entries = []
             for row in phone:
                 label = PHONE_INTENTS[row["intent"]]
-                if row["id"] is None and row["intent"] in {"new_client", "reschedule"}:
+                if row["id"] is None and row["text_pending"]:
+                    detail = "Waiting for caller to open text link"
+                elif row["id"] is None and row["intent"] in {"new_client", "reschedule"}:
                     detail = form("/phone-intake", "Open caller flow", field("call_sid", row["call_sid"]))
                 elif row["id"] and row["session"] == self.demo:
                     status = STATUS[row["state"]]
@@ -357,6 +374,12 @@ class Handler(BaseHTTPRequestHandler):
                     destination = self.start(db, data.get("scenario", [""])[0])
                 elif path == "/phone-intake":
                     destination = self.open_phone_intake(db, data.get("call_sid", [""])[0])
+                elif (handoff := re.fullmatch(r"/handoff/([a-zA-Z0-9_-]{43})", path)):
+                    token_hash = hashlib.sha256(handoff[1].encode()).hexdigest()
+                    text = db.execute(
+                        "SELECT call_sid FROM phone_texts WHERE token_hash = ? AND expires >= ? AND status IN ('sending', 'queued')",
+                        (token_hash, int(time.time()))).fetchone()
+                    destination = self.open_phone_intake(db, text["call_sid"], via_text=True) if text else None
                 else:
                     match = re.fullmatch(r"/request/([a-f0-9]{32})/(choose|approve|decline|book|acknowledge)", path)
                     destination = self.change(db, match[1], match[2], data) if match else None
@@ -406,7 +429,11 @@ class Handler(BaseHTTPRequestHandler):
             mime="text/xml; charset=utf-8",
         )
 
-    def open_phone_intake(self, db, call_sid):
+    def open_phone_intake(self, db, call_sid, *, via_text=False):
+        if not via_text and db.execute(
+                "SELECT 1 FROM phone_texts WHERE call_sid = ? AND status IN ('sending', 'queued') AND expires >= ?",
+                (call_sid, int(time.time()))).fetchone():
+            return None
         call = db.execute("SELECT intent FROM phone_calls WHERE call_sid = ?", (call_sid,)).fetchone()
         if call is None or call["intent"] not in {"new_client", "reschedule"}:
             return None

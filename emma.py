@@ -1,12 +1,16 @@
 """Render entry point for the existing demo UI and Emma's live call audio."""
 import asyncio
+import hashlib
 import json
 import logging
 import os
+import re
+import secrets
 import threading
 import time
+from urllib.parse import urlsplit
 
-from aiohttp import ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
+from aiohttp import BasicAuth, ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
 
 from app import Handler, PHONE_INTENTS, ThreadingHTTPServer, database, initialize
 
@@ -18,7 +22,12 @@ INSTRUCTIONS = (
     "and the caller should use fictional details only. Ask how you can help, one question at a time. "
     "When a caller sounds unsure, acknowledge what they said in one plain sentence, then ask one clear question. Confirm whether they want new-client intake, rescheduling, "
     "or staff follow-up. Once confirmed, use record_demo_request with only that fixed intent. "
-    "Only say it was recorded if the tool confirms success. No appointments or texts are sent in this call. "
+    "Only say it was recorded if the tool confirms success. Do not book or move an appointment over the call. "
+    "If texting is available and the request is for new-client intake or rescheduling, explain that the caller "
+    "can continue on their phone in a browser and explicitly ask if they want one text at the number they called from. "
+    "Wait for a clear yes before using send_demo_link. If accepted, say: Look for a text from Empathra. "
+    "Open the link when you're ready. You can finish there. Pause before asking whether they need anything else. "
+    "If the text cannot be queued, say so plainly. Never claim delivery from an accepted send. "
     "Do not ask for names, contact information, medical information or insurance. "
     "Do not provide clinical advice or claim a person will contact them. If someone describes immediate "
     "danger, explain that this demo cannot provide emergency assistance and advise contacting local emergency services."
@@ -29,6 +38,59 @@ TOOL = {
     "parameters": {"type": "object", "properties": {"intent": {"type": "string", "enum": list(PHONE_INTENTS)}},
                    "required": ["intent"], "additionalProperties": False},
 }
+
+
+TEXT_TOOL = {
+    "type": "function", "name": "send_demo_link",
+    "description": "Send one browser continuation link only after the caller explicitly consents to a text.",
+    "parameters": {"type": "object", "properties": {"consent": {"type": "boolean"}},
+                   "required": ["consent"], "additionalProperties": False},
+}
+
+
+def sms_config():
+    account = os.environ.get("TWILIO_ACCOUNT_SID", "")
+    if (os.environ.get("EMPATHRA_SMS_ENABLED") == "1" and re.fullmatch(r"AC[a-fA-F0-9]{32}", account)
+            and all(os.environ.get(name) for name in ("TWILIO_AUTH_TOKEN", "EMPATHRA_TEST_CALLER",
+                                                      "EMPATHRA_TWILIO_NUMBER", "EMPATHRA_TWILIO_VOICE_URL"))):
+        return account
+    return None
+
+
+async def send_demo_link(client, call_sid, consent):
+    account = sms_config()
+    if consent is not True or not account:
+        return "unavailable"
+    token = secrets.token_urlsafe(32)
+    with database() as db:
+        db.execute("BEGIN IMMEDIATE")
+        call = db.execute("SELECT intent FROM phone_calls WHERE call_sid = ? AND connected = 1",
+                          (call_sid,)).fetchone()
+        if not call or call["intent"] not in {"new_client", "reschedule"}:
+            return "unavailable"
+        prior = db.execute("SELECT status FROM phone_texts WHERE call_sid = ?", (call_sid,)).fetchone()
+        if prior:
+            return prior["status"]
+        db.execute("INSERT INTO phone_texts VALUES (?, ?, ?, 'sending')",
+                   (call_sid, hashlib.sha256(token.encode()).hexdigest(), int(time.time()) + 1800))
+    origin = urlsplit(os.environ["EMPATHRA_TWILIO_VOICE_URL"])
+    link = f"https://{origin.netloc}/handoff/{token}"
+    data = {"From": os.environ["EMPATHRA_TWILIO_NUMBER"], "To": os.environ["EMPATHRA_TEST_CALLER"],
+            "Body": f"Empathra demo: Continue your request in your browser: {link}"}
+    status = "sending"
+    try:
+        async with client.post(f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages.json",
+                               data=data, auth=BasicAuth(account, os.environ["TWILIO_AUTH_TOKEN"])) as response:
+            if response.status == 201:
+                status = "queued"
+            elif 400 <= response.status < 500:
+                status = "failed"
+                LOG.warning("SMS request rejected with HTTP %s", response.status)
+    except (TimeoutError, OSError):
+        LOG.warning("SMS send outcome unknown")
+    with database() as db:
+        db.execute("UPDATE phone_texts SET status = ? WHERE call_sid = ?", (status, call_sid))
+    return status
 
 
 def claim_call(call_sid, grant):
@@ -48,18 +110,21 @@ def record_request(call_sid, intent):
         return row is not None and row["intent"] == intent
 
 
-async def forward_caller(phone, voice):
+async def forward_caller(phone, voice, playback):
     async for message in phone:
         if message.type != WSMsgType.TEXT:
             continue
         packet = json.loads(message.data)
         if packet["event"] == "stop":
             return
-        if packet["event"] == "media":
+        if packet["event"] == "mark" and packet.get("mark", {}).get("name") == playback["mark"]:
+            playback["mark"] = None
+            playback["speaking"] = False
+        if packet["event"] == "media" and not playback["speaking"]:
             await voice.send_json({"type": "input_audio_buffer.append", "audio": packet["media"]["payload"]})
 
 
-async def forward_emma(phone, voice, stream_sid, call_sid):
+async def forward_emma(client, phone, voice, stream_sid, call_sid, playback):
     pending = {}
     async for message in voice:
         if message.type != WSMsgType.TEXT:
@@ -67,22 +132,34 @@ async def forward_emma(phone, voice, stream_sid, call_sid):
         event = json.loads(message.data)
         kind = event["type"]
         if kind == "response.output_audio.delta":
+            playback["speaking"] = True
+            playback["needs_mark"] = True
             await phone.send_json({"event": "media", "streamSid": stream_sid,
                                    "media": {"payload": event["delta"]}})
-        elif kind == "input_audio_buffer.speech_started":
-            await phone.send_json({"event": "clear", "streamSid": stream_sid})
-        elif kind == "response.function_call_arguments.done" and event.get("name") == TOOL["name"]:
+        elif kind == "response.function_call_arguments.done":
             try:
-                intent = json.loads(event["arguments"]).get("intent")
-            except (ValueError, AttributeError):
-                intent = None
-            pending[event["call_id"]] = {"recorded": record_request(call_sid, intent)}
-        elif kind == "response.done" and pending:
-            for tool_call, result in pending.items():
-                await voice.send_json({"type": "conversation.item.create", "item": {
-                    "type": "function_call_output", "call_id": tool_call, "output": json.dumps(result)}})
-            pending.clear()
-            await voice.send_json({"type": "response.create"})
+                arguments = json.loads(event["arguments"])
+                if not isinstance(arguments, dict):
+                    arguments = {}
+            except ValueError:
+                arguments = {}
+            if event.get("name") == TOOL["name"]:
+                pending[event["call_id"]] = {"recorded": record_request(call_sid, arguments.get("intent"))}
+            elif event.get("name") == TEXT_TOOL["name"]:
+                status = await send_demo_link(client, call_sid, arguments.get("consent"))
+                pending[event["call_id"]] = {"status": "unknown" if status == "sending" else status}
+        elif kind == "response.done":
+            if playback["needs_mark"]:
+                playback["needs_mark"] = False
+                playback["mark"] = secrets.token_hex(8)
+                await phone.send_json({"event": "mark", "streamSid": stream_sid,
+                                       "mark": {"name": playback["mark"]}})
+            if pending:
+                for tool_call, result in pending.items():
+                    await voice.send_json({"type": "conversation.item.create", "item": {
+                        "type": "function_call_output", "call_id": tool_call, "output": json.dumps(result)}})
+                pending.clear()
+                await voice.send_json({"type": "response.create"})
         elif kind == "error":
             LOG.warning("Realtime error code: %s", event.get("error", {}).get("code"))
             return
@@ -94,15 +171,18 @@ async def connect_voice(client, phone, start):
     async with client.ws_connect(REALTIME_URL, params={"model": model},
                                  headers={"Authorization": f"Bearer {key}"}) as voice:
         await voice.send_json({"type": "session.update", "session": {
-            "type": "realtime", "instructions": INSTRUCTIONS, "output_modalities": ["audio"],
+            "type": "realtime", "instructions": INSTRUCTIONS + (
+                "" if sms_config() else " Texting is unavailable for this call. Tell the tester they can continue in the demo dashboard."), "output_modalities": ["audio"],
             "audio": {"input": {"format": {"type": "audio/pcmu"},
-                                "turn_detection": {"type": "server_vad", "interrupt_response": True}},
+                                "turn_detection": {"type": "server_vad", "interrupt_response": False, "silence_duration_ms": 850}},
                       "output": {"format": {"type": "audio/pcmu"}, "voice": "marin", "speed": 0.88}},
-            "tools": [TOOL], "max_output_tokens": 220,
+            "tools": [TOOL, TEXT_TOOL] if sms_config() else [TOOL], "max_output_tokens": 400,
         }})
         await voice.send_json({"type": "response.create"})
-        tasks = [asyncio.create_task(forward_caller(phone, voice)),
-                 asyncio.create_task(forward_emma(phone, voice, start["streamSid"], start["callSid"]))]
+        playback = {"mark": None, "speaking": False, "needs_mark": False}
+        tasks = [asyncio.create_task(forward_caller(phone, voice, playback)),
+                 asyncio.create_task(forward_emma(client, phone, voice, start["streamSid"],
+                                                  start["callSid"], playback))]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
