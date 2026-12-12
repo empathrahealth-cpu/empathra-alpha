@@ -6,6 +6,7 @@ import html
 import os
 import re
 import secrets
+import time
 from itertools import groupby
 import sqlite3
 from contextlib import contextmanager
@@ -28,6 +29,7 @@ SCENARIOS = {
     "existing": ("Existing client · reschedule", "Casey Reed", "Existing appointment", "Blue Cross"),
     "handoff": ("Scripted urgent handoff", "Taylor Ellis", "Practice escalation requested", "—"),
 }
+PHONE_INTENTS = {"new_client": "New-client intake", "reschedule": "Reschedule request", "staff": "Staff follow-up"}
 STATUS = {
     "intake": "Intake link ready", "review": "Awaiting review", "ready": "Ready to book",
     "booked": "Booked", "declined": "Needs follow-up", "handoff": "Needs staff handoff",
@@ -52,6 +54,10 @@ def initialize():
             CREATE TABLE IF NOT EXISTS requests (
                 id TEXT PRIMARY KEY, session TEXT NOT NULL, scenario TEXT NOT NULL,
                 state TEXT NOT NULL, provider TEXT, slot TEXT, booked_at TEXT
+            );
+            CREATE TABLE IF NOT EXISTS phone_calls (
+                call_sid TEXT PRIMARY KEY, grant TEXT NOT NULL, expires INTEGER NOT NULL,
+                connected INTEGER NOT NULL DEFAULT 0, intent TEXT
             );
             CREATE UNIQUE INDEX IF NOT EXISTS occupied_slot
             ON requests(session, provider, slot) WHERE state = 'booked';
@@ -177,7 +183,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/queue":
                 rows = db.execute("SELECT * FROM requests WHERE session = ? ORDER BY rowid DESC",
                                   (self.demo,)).fetchall()
-                return self.reply(self.queue(rows))
+                phone = db.execute(
+                    "SELECT intent FROM phone_calls WHERE intent IS NOT NULL ORDER BY rowid DESC LIMIT 20"
+                ).fetchall()
+                return self.reply(self.queue(rows, phone))
             if path == "/scheduling":
                 rows = db.execute(
                     "SELECT * FROM requests WHERE session = ? AND state = 'booked' ORDER BY slot",
@@ -191,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(self.request_page(db, row))
         self.error_page("This request could not be found.", 404)
 
-    def queue(self, rows):
+    def queue(self, rows, phone):
         cards = []
         for row in rows:
             _, name, need, insurance = SCENARIOS[row["scenario"]]
@@ -218,6 +227,9 @@ class Handler(BaseHTTPRequestHandler):
         summary = "".join(f'<div class="metric {color}"><span>{label}</span><strong>{count}</strong></div>'
                           for label, count, color in metrics)
         content = f'<div class="metrics">{summary}</div><h2 class="section-heading">Practice queue</h2>{body}'
+        if phone:
+            entries = "".join(f'<li>{PHONE_INTENTS[row["intent"]]}</li>' for row in phone)
+            content += card("Emma phone requests", f"<ul>{entries}</ul>", "Fictional test calls")
         return page("Practice dashboard", content,
                     "Review intake requests, see bookings, and acknowledge handoffs.", view="dashboard")
 
@@ -335,6 +347,23 @@ class Handler(BaseHTTPRequestHandler):
                 or data.get("To") != [number] or data.get("Direction") != ["inbound"]):
             return self.reply("Forbidden.", 403, "text/plain; charset=utf-8")
 
+        caller = os.environ.get("EMPATHRA_TEST_CALLER", "")
+        call_sid = data.get("CallSid", [""])[0]
+        if (os.environ.get("EMPATHRA_MEDIA_SERVER") == "1" and os.environ.get("OPENAI_API_KEY")
+                and caller and data.get("From") == [caller] and re.fullmatch(r"CA[a-fA-F0-9]{32}", call_sid)):
+            with database() as db:
+                db.execute(
+                    "INSERT OR IGNORE INTO phone_calls(call_sid, grant, expires) VALUES (?, ?, ?)",
+                    (call_sid, secrets.token_urlsafe(24), int(time.time()) + 60))
+                grant = db.execute("SELECT grant FROM phone_calls WHERE call_sid = ?", (call_sid,)).fetchone()["grant"]
+            stream_url = "wss://" + urlsplit(url).netloc + "/twilio/media"
+            return self.reply(
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                f'<Response><Connect><Stream url="{esc(stream_url)}">'
+                f'<Parameter name="grant" value="{esc(grant)}"/></Stream></Connect>'
+                '<Say>Thank you for testing Empathra.</Say><Hangup/></Response>',
+                mime="text/xml; charset=utf-8",
+            )
         return self.reply(
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<Response><Say>You have reached the Empathra alpha test line. '
