@@ -1,7 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import {
   Activity, AlertCircle, Calendar, ChevronRight, ClipboardList, Clock,
-  LayoutDashboard, Phone, RefreshCw, User, Wallet
+  LayoutDashboard, Phone, RefreshCw, User
 } from 'lucide-react';
 import { HealthcareKPICard } from './HealthcareKPICard';
 import './style.css';
@@ -17,7 +17,6 @@ const nav = [
   { label: 'Dashboard', path: '/queue', icon: LayoutDashboard },
   { label: 'Live Calls', path: '#live-calls', icon: Phone },
   { label: 'Scheduling', path: '/scheduling', icon: Calendar },
-  { label: 'Remittance', path: '/remittance', icon: Wallet },
   { label: 'Call scenarios', path: '/', icon: ClipboardList },
 ];
 
