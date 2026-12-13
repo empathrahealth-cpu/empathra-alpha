@@ -11,7 +11,7 @@
 body { margin: 0; min-height: 100vh; }
 a { color: var(--blue); text-underline-offset: 4px; }
 :focus-visible { outline: 3px solid #3b82f6; outline-offset: 3px; }
-.calls, .dashboard, .schedule { padding-left: 248px; }
+.calls, .dashboard, .schedule, .remittance { padding-left: 248px; }
 .sidebar {
   position: fixed; inset: 0 auto 0 0; width: 248px;
   background: white; border-right: 1px solid var(--line);
@@ -73,7 +73,7 @@ select { display: block; width: 100%; background: white; border: 1px solid #9ca3
 .notice { background: #eff6ff; color: #1e3a8a; padding: 12px 16px; border-radius: 10px; }
 footer { color: var(--muted); font-size: .85rem; }
 @media (max-width: 840px) {
-  .calls, .dashboard, .schedule { padding-left: 0; }
+  .calls, .dashboard, .schedule, .remittance { padding-left: 0; }
   .sidebar { position: static; width: auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; }
   .sidebar .brand { padding: 12px 16px; }
   .sidebar nav { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px; }
@@ -101,3 +101,8 @@ footer { color: var(--muted); font-size: .85rem; }
 .slot-option { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; }
 .slot-option:has(:checked) { border-color: var(--blue); background: #eff6ff; color: var(--blue); }
 .slot-option input { accent-color: var(--blue); margin: 0; }
+
+.table-scroll { overflow-x: auto; }
+.ledger { width: 100%; border-collapse: collapse; text-align: left; }
+.ledger th, .ledger td { padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ledger thead { background: #eff6ff; }

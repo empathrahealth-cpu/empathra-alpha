@@ -1,13 +1,13 @@
 import { createRoot } from 'react-dom/client';
 import {
   Activity, AlertCircle, Calendar, ChevronRight, ClipboardList, Clock,
-  LayoutDashboard, Phone, RefreshCw, User
+  LayoutDashboard, Phone, RefreshCw, User, Wallet
 } from 'lucide-react';
 import { HealthcareKPICard } from './HealthcareKPICard';
 import './style.css';
 
 type Action = { label: string; path: string; call?: string };
-type Item = { title: string; detail: string; status: string; actions: Action[] };
+type Item = { title: string; detail: string; status: string; actions: Action[]; payment?: string };
 type Model = {
   month: string; calls: number; booked: number; review: number; attention: number;
   callActivity: Item[]; requests: Item[]; appointments: Item[];
@@ -17,6 +17,7 @@ const nav = [
   { label: 'Dashboard', path: '/queue', icon: LayoutDashboard },
   { label: 'Live Calls', path: '#live-calls', icon: Phone },
   { label: 'Scheduling', path: '/scheduling', icon: Calendar },
+  { label: 'Remittance', path: '/remittance', icon: Wallet },
   { label: 'Call scenarios', path: '/', icon: ClipboardList },
 ];
 
@@ -48,7 +49,8 @@ function ActivityPanel({ id, title, subtitle, icon: Icon, items, empty, link }: 
       {items.map((item, index) => <li key={index} className="space-y-3 rounded-xl border border-gray-200 p-4 hover:border-blue-200">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div><p className="font-semibold text-gray-900">{item.title}</p>
-            {item.detail && <p className="mt-1 text-sm text-gray-500">{item.detail}</p>}</div>
+            {item.detail && <p className="mt-1 text-sm text-gray-500">{item.detail}</p>}
+            {item.payment && <p className="mt-1 text-sm font-medium text-green-700">{item.payment}</p>}</div>
           <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-800">{item.status}</span>
         </div>
         <Actions actions={item.actions} />

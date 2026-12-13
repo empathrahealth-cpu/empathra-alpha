@@ -3,7 +3,7 @@ const mariaRiveraImg = '/assets/maria.png';
 const jamesChenImg = '/assets/james.png';
 const sarahWilliamsImg = '/assets/sarah.png';
 
-export function MobileSchedulingScreen({ requestId }: { requestId: string }) {
+export function MobileSchedulingScreen({ requestId, allowed, coverageNote }: { requestId: string; allowed: string[]; coverageNote: string }) {
   return (
     <div className="min-h-screen bg-gray-50">
 
@@ -15,7 +15,7 @@ export function MobileSchedulingScreen({ requestId }: { requestId: string }) {
           </div>
           <div>
             <p className="text-sm font-semibold text-gray-900">Find Your Therapist</p>
-            <p className="text-xs text-gray-500">3 demo providers</p>
+            <p className="text-xs text-gray-500">{allowed.length} demo {allowed.length === 1 ? "provider" : "providers"}</p>
           </div>
         </div>
       </div>
@@ -27,14 +27,19 @@ export function MobileSchedulingScreen({ requestId }: { requestId: string }) {
             <Shield className="w-3 h-3 text-[#1B3FBF]" />
           </div>
           <p className="text-sm text-blue-900">
-            Listed insurance plans are subject to verification. Fictional data only.
+            {coverageNote}
           </p>
         </div>
       </div>
 
+      <a href={`/request/${requestId}?coverage=change`} className="mx-5 mt-4 inline-block text-sm font-semibold text-blue-700">
+        Change insurance or payment choice
+      </a>
+
       {/* Therapist Cards */}
       <div className="px-5 py-6 space-y-4">
         {/* Dr. Maria Rivera */}
+        {allowed.includes("maria") && (
         <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm">
           <div className="p-5">
             {/* Profile Header */}
@@ -78,8 +83,10 @@ export function MobileSchedulingScreen({ requestId }: { requestId: string }) {
 </form>
           </div>
         </div>
+        )}
 
         {/* Dr. James Chen */}
+        {allowed.includes("james") && (
         <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm">
           <div className="p-5">
             {/* Profile Header */}
@@ -123,8 +130,10 @@ export function MobileSchedulingScreen({ requestId }: { requestId: string }) {
 </form>
           </div>
         </div>
+        )}
 
         {/* Dr. Sarah Williams */}
+        {allowed.includes("sarah") && (
         <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden shadow-sm">
           <div className="p-5">
             {/* Profile Header */}
@@ -164,6 +173,7 @@ export function MobileSchedulingScreen({ requestId }: { requestId: string }) {
 </form>
           </div>
         </div>
+        )}
       </div>
 
       <footer className="px-5 pb-6 text-center text-xs text-gray-500">
