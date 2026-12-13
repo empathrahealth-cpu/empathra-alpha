@@ -1,1 +1,108 @@
-@import "tailwindcss";
+:root {
+  color-scheme: light;
+  font-family: Inter, system-ui, sans-serif;
+  color: #111827;
+  background: #f9fafb;
+  --blue: #1d4ed8;
+  --muted: #4b5563;
+  --line: #e5e7eb;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; }
+a { color: var(--blue); text-underline-offset: 4px; }
+:focus-visible { outline: 3px solid #3b82f6; outline-offset: 3px; }
+.calls, .dashboard, .schedule, .remittance { padding-left: 248px; }
+.sidebar {
+  position: fixed; inset: 0 auto 0 0; width: 248px;
+  background: white; border-right: 1px solid var(--line);
+}
+.brand { display: inline-flex; align-items: center; }
+.brand img { display: block; width: auto; height: 40px; max-width: 100%; object-fit: contain; }
+.sidebar .brand { display: flex; padding: 24px; }
+.sidebar nav { display: grid; gap: 6px; padding: 12px; }
+.sidebar nav a { padding: 12px; border-radius: 12px; color: var(--muted); text-decoration: none; font-weight: 600; }
+.sidebar nav a:hover, .sidebar nav a[aria-current] { background: #eff6ff; color: var(--blue); }
+.workspace-header, .patient-header {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+  padding: 12px clamp(16px, 4vw, 36px); background: white; border-bottom: 1px solid var(--line);
+}
+.workspace-header > span { color: var(--muted); font-weight: 600; }
+.profile { display: flex; align-items: center; gap: 10px; text-align: right; font-size: .9rem; }
+.profile small { display: block; color: var(--muted); }
+.avatar {
+  display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%;
+  background: linear-gradient(135deg, #2563eb, #7c3aed); color: white; font-weight: 650;
+}
+main, footer { max-width: 1400px; margin: auto; padding: 24px clamp(16px, 4vw, 36px); }
+main { padding-top: 32px; }
+.patient main { max-width: 640px; }
+h1 { font-size: clamp(1.7rem, 4vw, 2rem); font-weight: 650; letter-spacing: -.025em; margin: 0 0 8px; }
+h2 { margin: 0 0 12px; font-size: 1.15rem; }
+p { line-height: 1.55; }
+.lede { color: var(--muted); margin: 0 0 24px; }
+.eyebrow {
+  display: inline-block; border-radius: 20px; padding: 4px 10px; background: #eff6ff;
+  color: var(--blue); font-size: .77rem; font-weight: 650; margin: 0 0 10px;
+}
+.metrics, .grid { display: grid; gap: 16px; }
+.metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); margin-bottom: 28px; }
+.grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); }
+.patient .grid { grid-template-columns: 1fr; }
+.card, .metric { background: white; border: 1px solid var(--line); border-radius: 16px; padding: 20px; }
+.metric { display: grid; gap: 6px; border-top: 3px solid var(--indicator); }
+.metric span { color: var(--muted); font-size: .85rem; }
+.metric strong { font-size: 1.75rem; }
+.blue { --indicator: #3b82f6; }
+.green { --indicator: #16a34a; }
+.purple { --indicator: #7c3aed; }
+.orange { --indicator: #ea580c; }
+.progress {
+  list-style: none; padding: 0; margin: 0 0 24px; display: grid;
+  grid-template-columns: repeat(3, 1fr); gap: 8px; font-size: .8rem;
+}
+.progress li { border-top: 3px solid var(--line); padding-top: 6px; color: var(--muted); }
+.progress li[aria-current] { border-color: var(--blue); color: var(--blue); font-weight: 700; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+button, select { font: inherit; padding: 11px 14px; border-radius: 10px; }
+button { background: var(--blue); color: white; border: 1px solid var(--blue); cursor: pointer; font-weight: 650; }
+button:hover { background: #1e40af; }
+.secondary { background: white; color: var(--blue); }
+.secondary:hover { background: #eff6ff; }
+.patient button { width: 100%; }
+select { display: block; width: 100%; background: white; border: 1px solid #9ca3af; margin: 7px 0 15px; }
+.notice { background: #eff6ff; color: #1e3a8a; padding: 12px 16px; border-radius: 10px; }
+footer { color: var(--muted); font-size: .85rem; }
+@media (max-width: 840px) {
+  .calls, .dashboard, .schedule, .remittance { padding-left: 0; }
+  .sidebar { position: static; width: auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+  .sidebar .brand { padding: 12px 16px; }
+  .sidebar nav { display: flex; flex-wrap: wrap; gap: 4px; padding: 8px; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.provider-profile { display: flex; align-items: flex-start; gap: 16px; }
+.provider-profile img { width: 64px; height: 64px; border-radius: 50%; object-fit: cover; }
+.provider-profile h2 { margin: 0 0 3px; }
+.provider-profile strong { color: var(--blue); font-size: .85rem; }
+.provider-profile p { margin: 6px 0 0; color: var(--muted); }
+.payment-tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+.payment-tags span { background: #f0fdf4; color: #166534; padding: 4px 9px; border-radius: 8px; font-size: .8rem; }
+.schedule-days { display: grid; gap: 16px; }
+.appointment-list { list-style: none; margin: 0; padding: 0; }
+.appointment { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 22px; padding: 14px 0; border-top: 1px solid var(--line); }
+.appointment time { min-width: 100px; color: var(--blue); font-weight: 650; }
+.appointment strong, .appointment span { display: block; }
+.appointment span { color: var(--muted); font-size: .85rem; margin-top: 4px; }
+.appointment a { margin-left: auto; }
+.slot-picker { border: 0; padding: 0; margin: 20px 0; }
+.slot-picker legend { padding: 0; font-weight: 650; }
+.slot-day { padding: 12px 0; border-bottom: 1px solid var(--line); }
+.slot-day h3 { font-size: .9rem; margin: 0 0 8px; }
+.slot-grid { display: flex; flex-wrap: wrap; gap: 8px; }
+.slot-option { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; cursor: pointer; }
+.slot-option:has(:checked) { border-color: var(--blue); background: #eff6ff; color: var(--blue); }
+.slot-option input { accent-color: var(--blue); margin: 0; }
+
+.table-scroll { overflow-x: auto; }
+.ledger { width: 100%; border-collapse: collapse; text-align: left; }
+.ledger th, .ledger td { padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.ledger thead { background: #eff6ff; }
