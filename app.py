@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import html
+import json
 import os
 import re
 import secrets
@@ -62,6 +63,9 @@ def initialize():
             );
             CREATE TABLE IF NOT EXISTS phone_intake_links (
                 call_sid TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE
+            );
+            CREATE TABLE IF NOT EXISTS call_usage (
+                call_sid TEXT PRIMARY KEY, answered_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS phone_texts (
                 call_sid TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
@@ -215,6 +219,15 @@ class Handler(BaseHTTPRequestHandler):
                        LEFT JOIN requests ON requests.id = links.request_id
                        WHERE calls.intent IS NOT NULL ORDER BY calls.rowid DESC LIMIT 20"""
                 ).fetchall()
+                dashboard = FIGMA_CALLER / "dashboard.html"
+                if dashboard.is_file():
+                    today = datetime.now(ZoneInfo("America/New_York"))
+                    month_start = today.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+                    count = db.execute("SELECT count(*) FROM call_usage WHERE answered_at >= ? AND answered_at <= ?",
+                                       (int(month_start.timestamp()), int(today.timestamp()))).fetchone()[0]
+                    model = self.dashboard_data(rows, phone, today.strftime("%B"), count)
+                    return self.reply(dashboard.read_text().replace(
+                        "EMPATHRA_DASHBOARD_DATA", esc(json.dumps(model))))
                 return self.reply(self.queue(rows, phone))
             if path == "/scheduling":
                 rows = db.execute(
@@ -228,6 +241,51 @@ class Handler(BaseHTTPRequestHandler):
                 if row:
                     return self.reply(self.request_page(db, row))
         self.error_page("This request could not be found.", 404)
+
+    def dashboard_data(self, rows, phone, month, calls):
+        requests = []
+        appointments = []
+        for row in rows:
+            path = f'/request/{row["id"]}'
+            _, name, need, insurance = SCENARIOS[row["scenario"]]
+            provider = PROVIDERS[row["provider"]][0] if row["provider"] else ""
+            actions = [{"label": "Open caller view", "path": path}]
+            if row["state"] == "review":
+                actions[:0] = [{"label": label, "path": path + "/" + label.lower()}
+                               for label in ("Approve", "Decline")]
+            elif row["state"] == "handoff":
+                actions.insert(0, {"label": "Acknowledge handoff", "path": path + "/acknowledge"})
+            requests.append({"title": name, "detail": " · ".join(x for x in (need, insurance, provider) if x),
+                             "status": STATUS[row["state"]], "actions": actions})
+            if row["state"] == "booked":
+                appointments.append({"title": name, "detail": f'{display_slot(row["slot"])} · {provider}',
+                                     "status": "Confirmed", "actions": actions, "slot": row["slot"]})
+
+        activity = []
+        for row in phone:
+            actions = []
+            if row["id"]:
+                status = STATUS[row["state"]]
+                if row["session"] == self.demo:
+                    actions.append({"label": status, "path": f'/request/{row["id"]}'})
+            elif row["text_pending"]:
+                status = "Waiting for caller to open text link"
+            elif row["intent"] in {"new_client", "reschedule"}:
+                status = "Caller flow ready"
+                actions.append({"label": "Open caller flow", "path": "/phone-intake", "call": row["call_sid"]})
+            else:
+                status = "Needs staff follow-up"
+            activity.append({"title": PHONE_INTENTS[row["intent"]], "status": status, "actions": actions,
+                             "detail": display_slot(row["slot"]) if row["slot"] and row["session"] == self.demo else ""})
+
+        unhandled = sum(row["intent"] == "staff" for row in phone)
+        return {
+            "month": month, "calls": calls, "booked": len(appointments),
+            "review": sum(row["state"] == "review" for row in rows),
+            "attention": unhandled + sum(row["state"] in {"declined", "handoff"} for row in rows),
+            "callActivity": activity, "requests": requests,
+            "appointments": sorted(appointments, key=lambda item: item["slot"]),
+        }
 
     def queue(self, rows, phone):
         cards = []

@@ -126,6 +126,7 @@ async def forward_caller(phone, voice, playback):
 
 async def forward_emma(client, phone, voice, stream_sid, call_sid, playback):
     pending = {}
+    usage_recorded = False
     async for message in voice:
         if message.type != WSMsgType.TEXT:
             continue
@@ -136,6 +137,10 @@ async def forward_emma(client, phone, voice, stream_sid, call_sid, playback):
             playback["needs_mark"] = True
             await phone.send_json({"event": "media", "streamSid": stream_sid,
                                    "media": {"payload": event["delta"]}})
+            if not usage_recorded:
+                with database() as db:
+                    db.execute("INSERT OR IGNORE INTO call_usage VALUES (?, ?)", (call_sid, int(time.time())))
+                usage_recorded = True
         elif kind == "response.function_call_arguments.done":
             try:
                 arguments = json.loads(event["arguments"])
