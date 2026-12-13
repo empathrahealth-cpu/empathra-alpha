@@ -31,6 +31,9 @@ SCENARIOS = {
     "existing": ("Existing client · reschedule", "Casey Reed", "Existing appointment", "Blue Cross"),
     "handoff": ("Scripted urgent handoff", "Taylor Ellis", "Practice escalation requested", "—"),
 }
+DEMO_VISIT_CENTS = 12000
+DEMO_DEPOSIT_CENTS = 2500
+DEMO_PAYOUT_FEE_CENTS = 100
 DEMO_COVERAGE = {
     "Aetna": "active",
     "Cigna": "needs review",
@@ -70,6 +73,19 @@ def initialize():
             CREATE TABLE IF NOT EXISTS phone_intake_links (
                 call_sid TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE
             );
+            CREATE TABLE IF NOT EXISTS demo_payments (
+                request_id TEXT PRIMARY KEY, receipt TEXT NOT NULL UNIQUE,
+                amount_cents INTEGER NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS demo_payouts (
+                id TEXT PRIMARY KEY, session TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE TABLE IF NOT EXISTS demo_payout_items (
+                request_id TEXT PRIMARY KEY REFERENCES demo_payments(request_id),
+                payout_id TEXT NOT NULL REFERENCES demo_payouts(id),
+                gross_cents INTEGER NOT NULL, fee_cents INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS demo_coverage (
                 request_id TEXT PRIMARY KEY, plan TEXT NOT NULL
             );
@@ -90,6 +106,15 @@ def slots():
     weekdays = (today + timedelta(days=offset) for offset in range(1, 8))
     return [f"{day.isoformat()}T{hour}" for day in weekdays if day.weekday() < 5
             for hour in ("10:00", "14:00")]
+
+
+def money(cents):
+    return f"${cents // 100}.{cents % 100:02d}"
+
+
+def self_pay(db, request_id):
+    return db.execute("SELECT 1 FROM demo_coverage WHERE request_id = ? AND plan = 'Self-pay'",
+                      (request_id,)).fetchone() is not None
 
 
 def display_slot(value):
@@ -127,12 +152,14 @@ def page(title, body, intro="", *, view="calls", step=None):
     if view != "patient":
         dashboard_current = ' aria-current="page"' if view == "dashboard" else ""
         schedule_current = ' aria-current="page"' if view == "schedule" else ""
+        remittance_current = ' aria-current="page"' if view == "remittance" else ""
         calls_current = ' aria-current="page"' if view == "calls" else ""
         shell = f"""
 <aside class="sidebar">{logo}
   <nav aria-label="Practice navigation">
     <a href="/queue"{dashboard_current}>Dashboard</a>
     <a href="/scheduling"{schedule_current}>Scheduling</a>
+    <a href="/remittance"{remittance_current}>Remittance</a>
     <a href="/"{calls_current}>Call scenarios</a>
   </nav>
 </aside>
@@ -218,8 +245,10 @@ class Handler(BaseHTTPRequestHandler):
         with database() as db:
             if path == "/queue":
                 rows = db.execute(
-                    """SELECT requests.*, demo_coverage.plan AS coverage_plan FROM requests
+                    """SELECT requests.*, demo_coverage.plan AS coverage_plan,
+                              demo_payments.amount_cents AS payment_amount FROM requests
                        LEFT JOIN demo_coverage ON demo_coverage.request_id = requests.id
+                       LEFT JOIN demo_payments ON demo_payments.request_id = requests.id
                        WHERE session = ? ORDER BY requests.rowid DESC""",
                                   (self.demo,)).fetchall()
                 phone = db.execute(
@@ -241,6 +270,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(dashboard.read_text().replace(
                         "EMPATHRA_DASHBOARD_DATA", esc(json.dumps(model))))
                 return self.reply(self.queue(rows, phone))
+            if path == "/remittance":
+                return self.reply(self.remittance(db))
             if path == "/scheduling":
                 rows = db.execute(
                     "SELECT * FROM requests WHERE session = ? AND state = 'booked' ORDER BY slot",
@@ -265,17 +296,22 @@ class Handler(BaseHTTPRequestHandler):
             if plan:
                 outcome = DEMO_COVERAGE[plan]
                 insurance = "Self-pay selected" if outcome == "self-pay" else f"{plan} · simulated eligibility {outcome}"
+            payment = ""
+            if row["payment_amount"] is not None:
+                payment = f"Test deposit received · {money(row['payment_amount'])}"
+            elif plan == "Self-pay" and row["state"] == "ready":
+                payment = f"Test deposit due · {money(DEMO_DEPOSIT_CENTS)}"
             actions = [{"label": "Open caller view", "path": path}]
             if row["state"] == "review":
                 actions[:0] = [{"label": label, "path": path + "/" + label.lower()}
                                for label in ("Approve", "Decline")]
             elif row["state"] == "handoff":
                 actions.insert(0, {"label": "Acknowledge handoff", "path": path + "/acknowledge"})
-            requests.append({"title": name, "detail": " · ".join(x for x in (need, insurance, provider) if x),
+            requests.append({"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment) if x),
                              "status": STATUS[row["state"]], "actions": actions})
             if row["state"] == "booked":
                 appointments.append({"title": name, "detail": f'{display_slot(row["slot"])} · {provider}',
-                                     "status": "Confirmed", "actions": actions, "slot": row["slot"]})
+                                     "status": "Confirmed", "actions": actions, "slot": row["slot"], "payment": payment})
 
         activity = []
         for row in phone:
@@ -353,6 +389,60 @@ class Handler(BaseHTTPRequestHandler):
         return page("Practice dashboard", content,
                     "Review intake requests, see bookings, and acknowledge handoffs.", view="dashboard")
 
+    def unpaid_deposits(self, db, cutoff):
+        return db.execute(
+            """SELECT payments.rowid AS sequence, payments.request_id, payments.receipt, payments.amount_cents
+               FROM demo_payments AS payments JOIN requests ON requests.id = payments.request_id
+               LEFT JOIN demo_payout_items AS items ON items.request_id = payments.request_id
+               WHERE requests.session = ? AND items.request_id IS NULL AND payments.rowid <= ?
+               ORDER BY payments.rowid""", (self.demo, cutoff)).fetchall()
+
+    def remittance(self, db):
+        deposits = self.unpaid_deposits(db, 2**63 - 1)
+        pending = '<p>No test deposits are awaiting payout.</p>'
+        if deposits:
+            gross = sum(row["amount_cents"] for row in deposits)
+            fees = sum(min(DEMO_PAYOUT_FEE_CENTS, row["amount_cents"]) for row in deposits)
+            pending = (f'<p>{len(deposits)} test deposit(s) · Gross {money(gross)} · '
+                       f'Sample fees {money(fees)} · Net {money(gross - fees)}</p>' +
+                       form("/remittance/payout", "Create simulated payout", field("cutoff", deposits[-1]["sequence"])))
+        payouts = db.execute(
+            """SELECT payouts.id, payouts.created_at, items.gross_cents, items.fee_cents, payments.receipt
+               FROM demo_payouts AS payouts JOIN demo_payout_items AS items ON items.payout_id = payouts.id
+               JOIN demo_payments AS payments ON payments.request_id = items.request_id
+               WHERE payouts.session = ? ORDER BY payouts.rowid DESC, payments.rowid""",
+            (self.demo,)).fetchall()
+        history = []
+        for reference, items in groupby(payouts, key=lambda row: row["id"]):
+            lines = list(items)
+            gross = sum(row["gross_cents"] for row in lines)
+            fees = sum(row["fee_cents"] for row in lines)
+            receipts = "".join(
+                f'<tr><th scope="row">{esc(row["receipt"])}</th><td>{money(row["gross_cents"])}</td>'
+                f'<td>{money(row["fee_cents"])}</td><td>{money(row["gross_cents"] - row["fee_cents"])}</td></tr>'
+                for row in lines)
+            body = (f'<p>Gross {money(gross)} · Sample fees {money(fees)} · Net {money(gross - fees)}</p>'
+                    '<div class="table-scroll"><table class="ledger"><thead><tr><th scope="col">Receipt</th>'
+                    '<th scope="col">Gross</th><th scope="col">Fee</th><th scope="col">Net</th>'
+                    f'</tr></thead><tbody>{receipts}</tbody></table></div>')
+            history.append(card(esc(reference), body, "Simulated payout"))
+        return page("Remittance", '<div class="schedule-days">' + card("Awaiting payout", pending) +
+                    ("".join(history) or card("Payout history", "<p>No simulated payouts yet.</p>")) + "</div>",
+                    "Reconcile test patient deposits to a practice payout. No funds are transferred.",
+                    view="remittance")
+
+    def create_payout(self, db, cutoff):
+        if not re.fullmatch(r"[0-9]{1,18}", cutoff):
+            return None
+        deposits = self.unpaid_deposits(db, int(cutoff))
+        if deposits:
+            reference = "PAYOUT-DEMO-" + secrets.token_hex(5).upper()
+            db.execute("INSERT INTO demo_payouts(id, session) VALUES (?, ?)", (reference, self.demo))
+            db.executemany("INSERT INTO demo_payout_items VALUES (?, ?, ?, ?)",
+                           [(row["request_id"], reference, row["amount_cents"],
+                             min(DEMO_PAYOUT_FEE_CENTS, row["amount_cents"])) for row in deposits])
+        return "/remittance"
+
     def schedule(self, rows):
         days = []
         for date, appointments in groupby(rows, key=lambda row: row["slot"][:10]):
@@ -384,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
                 notes = {
                     "active": f"{plan} returned active in the demo check. Coverage and costs can vary.",
                     "needs review": f"{plan} needs practice review before booking.",
-                    "self-pay": "Self-pay selected. Ask the practice about rates.",
+                    "self-pay": f"Demo self-pay visit {money(DEMO_VISIT_CENTS)} · {money(DEMO_DEPOSIT_CENTS)} test deposit at booking.",
                 }
                 model = {
                     "choose": outcome in {None, "inactive"} or urlsplit(self.path).query == "coverage=change",
@@ -429,7 +519,24 @@ class Handler(BaseHTTPRequestHandler):
             if state == "booked":
                 body += (f'<p class="notice">Simulated SMS · Your appointment is confirmed for '
                          f'{display_slot(row["slot"])}.</p>')
+            if state == "booked":
+                payment = db.execute("SELECT receipt, amount_cents FROM demo_payments WHERE request_id = ?",
+                                     (row["id"],)).fetchone()
+                if payment:
+                    body += (f'<p>Test deposit recorded: <strong>{money(payment["amount_cents"])}</strong> '
+                             f'· Receipt {esc(payment["receipt"])}. No money moved.</p>')
             label = "Reschedule appointment" if state == "booked" else "Confirm appointment"
+            if state == "ready" and self_pay(db, row["id"]):
+                label = "Review test payment"
+                body += (f'<p class="notice">Demo visit: {money(DEMO_VISIT_CENTS)}. '
+                         f'Test deposit due at booking: {money(DEMO_DEPOSIT_CENTS)}.</p>')
+                query = parse_qs(urlsplit(self.path).query)
+                selected = query.get("checkout", [""])[0]
+                if selected and selected in slots() and selected not in occupied:
+                    declined = query.get("declined") == ["1"]
+                    return self.checkout(row, selected, declined)
+                if selected:
+                    body += '<p role="status">That time is unavailable. Choose another appointment.</p>' 
             if choices:
                 body += (f'<form method="post" action="{path}/book">'
                          f'<fieldset class="slot-picker"><legend>Available appointments · Eastern time</legend>'
@@ -446,6 +553,21 @@ class Handler(BaseHTTPRequestHandler):
         }
         return page(STATUS[state], card(name, f'<p>{messages[state]}</p>'),
                     view="patient", step=1 if state in {"review", "declined"} else None)
+
+    def checkout(self, row, slot, declined):
+        route = f'/request/{row["id"]}/book'
+        hidden = field("slot", slot) + field("previous", "")
+        body = (f'<p>{PROVIDERS[row["provider"]][0]} · {display_slot(slot)}</p>'
+                f'<p>Visit {money(DEMO_VISIT_CENTS)} · Test deposit {money(DEMO_DEPOSIT_CENTS)} · '
+                f'Illustrative remaining balance {money(DEMO_VISIT_CENTS - DEMO_DEPOSIT_CENTS)}</p>'
+                '<p>No card details are needed. No money will move.</p>')
+        if declined:
+            body += '<p class="notice" role="alert">Test payment declined. Your appointment is unconfirmed.</p>'
+        body += ('<div class="actions">' +
+                 form(route, f'Pay {money(DEMO_DEPOSIT_CENTS)} in test mode', hidden + field("payment", "success")) +
+                 form(route, "Simulate decline", hidden + field("payment", "decline"), css="secondary") +
+                 f'</div><p><a href="/request/{row["id"]}">Choose a different time</a></p>')
+        return page("Review test payment", card("Self-pay appointment", body), view="patient", step=2)
 
     def do_POST(self):
         self.demo = self.session()
@@ -464,6 +586,8 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute("BEGIN IMMEDIATE")
                 if path == "/start":
                     destination = self.start(db, data.get("scenario", [""])[0])
+                elif path == "/remittance/payout":
+                    destination = self.create_payout(db, data.get("cutoff", [""])[0])
                 elif path == "/phone-intake":
                     destination = self.open_phone_intake(db, data.get("call_sid", [""])[0])
                 elif (handoff := re.fullmatch(r"/handoff/([a-zA-Z0-9_-]{43})", path)):
@@ -613,6 +737,17 @@ class Handler(BaseHTTPRequestHandler):
                 return destination
             if slot not in slots() or previous != (row["slot"] or ""):
                 return None
+            if state == "ready" and self_pay(db, request_id):
+                if db.execute("""SELECT 1 FROM requests WHERE session = ? AND provider = ?
+                                 AND slot = ? AND state = 'booked'""",
+                              (self.demo, row["provider"], slot)).fetchone():
+                    return f"{destination}?checkout={slot}"
+                payment = data.get("payment", [""])[0]
+                if payment != "success":
+                    suffix = "&declined=1" if payment == "decline" else ""
+                    return f"{destination}?checkout={slot}{suffix}"
+                db.execute("INSERT INTO demo_payments (request_id, receipt, amount_cents) VALUES (?, ?, ?)",
+                           (request_id, "DEMO-" + secrets.token_hex(5).upper(), DEMO_DEPOSIT_CENTS))
             db.execute("UPDATE requests SET slot = ?, state = 'booked', booked_at = CURRENT_TIMESTAMP WHERE id = ?",
                        (slot, request_id))
             return destination
