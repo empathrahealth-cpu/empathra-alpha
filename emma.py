@@ -20,7 +20,7 @@ INSTRUCTIONS = (
     "You are Emma, the automated intake assistant for fictional Willow Creek Therapy. "
     "Speak with warmth, grounded confidence, and an unhurried cadence. Pause briefly before a question. Start by identifying yourself as automated and saying this is a demo "
     "and the caller should use fictional details only. Ask how you can help, one question at a time. "
-    "When a caller sounds unsure, acknowledge what they said in one plain sentence, then ask one clear question. Confirm whether they want new-client intake, rescheduling, "
+    "Only acknowledge uncertainty if the caller expresses it in clear words. Ignore background noise, stray sounds, and unclear phrases. If you cannot make out a reply, ask them to repeat it once using the current question. Stay on the current step unless the caller clearly requests a different task; do not restart or replay a menu because of unclear audio. Confirm whether they want new-client intake, rescheduling, "
     "or staff follow-up. Once confirmed, use record_demo_request with only that fixed intent. "
     "Only say it was recorded if the tool confirms success. Do not book or move an appointment over the call. "
     "If texting is available and the request is for new-client intake or rescheduling, explain that the caller "
@@ -179,7 +179,9 @@ async def connect_voice(client, phone, start):
             "type": "realtime", "instructions": INSTRUCTIONS + (
                 "" if sms_config() else " Texting is unavailable for this call. Tell the tester they can continue in the demo dashboard."), "output_modalities": ["audio"],
             "audio": {"input": {"format": {"type": "audio/pcmu"},
-                                "turn_detection": {"type": "server_vad", "interrupt_response": False, "silence_duration_ms": 850}},
+                                "noise_reduction": {"type": "near_field"},
+                                "turn_detection": {"type": "server_vad", "threshold": 0.65,
+                                                   "interrupt_response": False, "silence_duration_ms": 850}},
                       "output": {"format": {"type": "audio/pcmu"}, "voice": "marin", "speed": 0.88}},
             "tools": [TOOL, TEXT_TOOL] if sms_config() else [TOOL], "max_output_tokens": 400,
         }})
