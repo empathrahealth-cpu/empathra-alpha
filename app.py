@@ -18,6 +18,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
+from nexhealth import CheckError, Sandbox
+
 ROOT = Path(__file__).resolve().parent
 FIGMA_CALLER = ROOT / "figma-caller" / "dist"
 PROVIDERS = {
@@ -77,6 +79,11 @@ def initialize():
                 request_id TEXT PRIMARY KEY, receipt TEXT NOT NULL UNIQUE,
                 amount_cents INTEGER NOT NULL, recorded_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS nexhealth_bookings (
+                request_id TEXT PRIMARY KEY, selected_time TEXT NOT NULL,
+                appointment_id INTEGER, verified INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS nexhealth_slot_once ON nexhealth_bookings(selected_time);
             CREATE TABLE IF NOT EXISTS demo_payouts (
                 id TEXT PRIMARY KEY, session TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -246,9 +253,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/queue":
                 rows = db.execute(
                     """SELECT requests.*, demo_coverage.plan AS coverage_plan,
-                              demo_payments.amount_cents AS payment_amount FROM requests
+                              demo_payments.amount_cents AS payment_amount, nexhealth_bookings.appointment_id AS nex_id FROM requests
                        LEFT JOIN demo_coverage ON demo_coverage.request_id = requests.id
                        LEFT JOIN demo_payments ON demo_payments.request_id = requests.id
+                       LEFT JOIN nexhealth_bookings ON nexhealth_bookings.request_id = requests.id AND nexhealth_bookings.verified = 1
                        WHERE session = ? ORDER BY requests.rowid DESC""",
                                   (self.demo,)).fetchall()
                 phone = db.execute(
@@ -301,17 +309,18 @@ class Handler(BaseHTTPRequestHandler):
                 payment = f"Test deposit received · {money(row['payment_amount'])}"
             elif plan == "Self-pay" and row["state"] == "ready":
                 payment = f"Test deposit due · {money(DEMO_DEPOSIT_CENTS)}"
+            nex = f'NexHealth sandbox #{row["nex_id"]}' if row["nex_id"] else ""
             actions = [{"label": "Open caller view", "path": path}]
             if row["state"] == "review":
                 actions[:0] = [{"label": label, "path": path + "/" + label.lower()}
                                for label in ("Approve", "Decline")]
             elif row["state"] == "handoff":
                 actions.insert(0, {"label": "Acknowledge handoff", "path": path + "/acknowledge"})
-            requests.append({"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment) if x),
+            requests.append({"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment, nex) if x),
                              "status": STATUS[row["state"]], "actions": actions})
             if row["state"] == "booked":
                 appointments.append({"title": name, "detail": f'{display_slot(row["slot"])} · {provider}',
-                                     "status": "Confirmed", "actions": actions, "slot": row["slot"], "payment": payment})
+                                     "status": "Confirmed", "actions": actions, "slot": row["slot"], "payment": payment or nex})
 
         activity = []
         for row in phone:
@@ -503,6 +512,9 @@ class Handler(BaseHTTPRequestHandler):
                     "".join(providers) + "</div>")
             return page("Choose a counselor", body, f"{name} · {need} · {insurance}", view="patient", step=0)
         if state in {"ready", "booked"}:
+            remote = db.execute("SELECT * FROM nexhealth_bookings WHERE request_id = ?", (row["id"],)).fetchone()
+            if remote or (state == "ready" and self.nex_eligible(db, row)):
+                return self.nex_page(row, remote)
             provider = PROVIDERS[row["provider"]][0]
             occupied = {record["slot"] for record in db.execute(
                 "SELECT slot FROM requests WHERE session = ? AND provider = ? AND state = 'booked'",
@@ -554,6 +566,88 @@ class Handler(BaseHTTPRequestHandler):
         return page(STATUS[state], card(name, f'<p>{messages[state]}</p>'),
                     view="patient", step=1 if state in {"review", "declined"} else None)
 
+    def nex_eligible(self, db, row):
+        return (os.environ.get("EMPATHRA_NEXHEALTH_SANDBOX") == "1" and row["provider"] == "maria"
+                and db.execute("SELECT 1 FROM demo_coverage WHERE request_id = ? AND plan = 'Aetna'",
+                               (row["id"],)).fetchone())
+
+    def nex_page(self, row, remote):
+        path = f'/request/{row["id"]}'
+        if remote:
+            if remote["verified"]:
+                message = (f'<p>Confirmed in NexHealth sandbox · Appointment #{remote["appointment_id"]}</p>'
+                           f'<p>{display_slot(row["slot"])}</p>')
+                return page("Booked", card("Maria Rivera, LCSW", message), view="patient", step=2)
+            message = "<p>A prior booking attempt needs verification before you book again.</p>"
+            if remote["appointment_id"]:
+                message += form(path + "/nex-verify", "Check NexHealth booking")
+            return page("Booking needs verification", card("NexHealth sandbox", message), view="patient", step=2)
+        try:
+            available = Sandbox().openings()
+        except (CheckError, KeyError, TypeError, ValueError):
+            available = {}
+            message = "<p>Could not read NexHealth availability. Refresh to try again.</p>"
+        else:
+            message = "<p>No 30-minute openings were returned for the next seven days.</p>"
+        if available:
+            options = "".join(
+                f'<label class="slot-option"><input type="radio" name="slot" required value="{esc(slot)}">'
+                f'<span>{display_slot(datetime.fromisoformat(slot).astimezone(ZoneInfo("America/New_York")).isoformat())}</span></label>'
+                for slot in list(available)[:12])
+            message = (f'<form method="post" action="{path}/nex-book"><fieldset class="slot-picker">'
+                       f'<legend>Available times · Eastern</legend><div class="slot-grid">{options}</div>'
+                       '</fieldset><button>Book sandbox appointment</button></form>')
+        return page("NexHealth availability", card("Maria Rivera, LCSW", message),
+                    "Fictional appointment in the NexHealth sandbox.", view="patient", step=2)
+
+    def nex_book(self, request_id, selected, verify_only):
+        path = f"/request/{request_id}"
+        with database() as db:
+            row = db.execute("SELECT * FROM requests WHERE id = ? AND session = ?",
+                             (request_id, self.demo)).fetchone()
+            if not row:
+                return self.error_page("This request could not be found.", 404)
+            remote = db.execute("SELECT * FROM nexhealth_bookings WHERE request_id = ?", (request_id,)).fetchone()
+            if remote and (remote["verified"] or not verify_only):
+                return self.redirect(path)
+            if verify_only and (not remote or not remote["appointment_id"]):
+                return self.error_page("No NexHealth appointment ID is available to verify.", 409)
+            if not remote and (row["state"] != "ready" or not self.nex_eligible(db, row)):
+                return self.error_page("This request is not eligible for the sandbox.", 409)
+        try:
+            sandbox = Sandbox()
+            if remote:
+                selected = remote["selected_time"]
+                appointment = remote["appointment_id"]
+            else:
+                room = sandbox.openings().get(selected)
+                if not room:
+                    return self.redirect(path)
+                patient = sandbox.patient()
+                with database() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    current = db.execute("SELECT state FROM requests WHERE id = ?", (request_id,)).fetchone()
+                    if current["state"] != "ready":
+                        return self.redirect(path)
+                    inserted = db.execute(
+                        "INSERT OR IGNORE INTO nexhealth_bookings(request_id, selected_time) VALUES (?, ?)",
+                        (request_id, selected)).rowcount
+                if not inserted:
+                    return self.error_page("This appointment or time is already being processed. Open the request to see its status.", 409)
+                appointment = sandbox.create(selected, room, patient, f"Empathra sandbox {request_id}")
+                with database() as db:
+                    db.execute("UPDATE nexhealth_bookings SET appointment_id = ? WHERE request_id = ?",
+                               (appointment, request_id))
+            if sandbox.verify(appointment, selected):
+                slot = datetime.fromisoformat(selected).astimezone(ZoneInfo("America/New_York")).strftime("%Y-%m-%dT%H:%M")
+                with database() as db:
+                    db.execute("UPDATE requests SET state = 'booked', slot = ?, booked_at = CURRENT_TIMESTAMP WHERE id = ?",
+                               (slot, request_id))
+                    db.execute("UPDATE nexhealth_bookings SET verified = 1 WHERE request_id = ?", (request_id,))
+        except (CheckError, ValueError, TypeError, KeyError, sqlite3.IntegrityError):
+            return self.error_page("NexHealth booking could not be confirmed. Open the request to check its status before retrying.", 502)
+        return self.redirect(path)
+
     def checkout(self, row, slot, declined):
         route = f'/request/{row["id"]}/book'
         hidden = field("slot", slot) + field("previous", "")
@@ -581,6 +675,9 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/twilio/voice":
             return self.twilio_voice(data)
+        remote = re.fullmatch(r"/request/([a-f0-9]{32})/(nex-book|nex-verify)", path)
+        if remote:
+            return self.nex_book(remote[1], data.get("slot", [""])[0], remote[2] == "nex-verify")
         try:
             with database() as db:
                 db.execute("BEGIN IMMEDIATE")
@@ -731,6 +828,10 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("UPDATE requests SET state = ? WHERE id = ?", (next_state, request_id))
             return "/queue"
         if action == "book" and state in {"ready", "booked"}:
+            if self.nex_eligible(db, row) and state == "ready":
+                return destination
+            if db.execute("SELECT 1 FROM nexhealth_bookings WHERE request_id = ?", (request_id,)).fetchone():
+                return destination
             slot = data.get("slot", [""])[0]
             previous = data.get("previous", [""])[0]
             if slot == row["slot"]:
