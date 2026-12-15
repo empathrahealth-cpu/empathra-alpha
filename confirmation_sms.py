@@ -35,9 +35,27 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def request_headers(account, token):
+    credentials = base64.b64encode(f"{account}:{token}".encode()).decode()
+    return {"Authorization": f"Basic {credentials}", "Content-Type": "application/x-www-form-urlencoded"}
+
+
+def delivery_state(data):
+    status = data.get("status")
+    if status == "delivered":
+        return "delivered"
+    if status in {"failed", "undelivered", "canceled"}:
+        return "failed"
+    return "queued"
+
+
+def error_code(data):
+    code = data.get("error_code")
+    return code if type(code) is int else None
+
+
 def send(config, *, receipt=None):
     account, service, token, sender, recipient = config
-    credentials = base64.b64encode(f"{account}:{token}".encode()).decode()
     body = f"{practice_name()}: Your demo appointment is confirmed."
     if receipt:
         amount = receipt["amount_cents"] / 100
@@ -48,25 +66,42 @@ def send(config, *, receipt=None):
         "Body": body,
     }).encode()
     request = Request(f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages.json",
-                      data=message, headers={"Authorization": f"Basic {credentials}",
-                                             "Content-Type": "application/x-www-form-urlencoded"})
+                      data=message, headers=request_headers(account, token))
     try:
         with build_opener(NoRedirect()).open(request, timeout=4) as response:
             if response.status != 201:
-                return "unknown"
-            sid = response_fields(response).get("sid")
+                return "unknown", None, None
+            data = response_fields(response)
+            sid = data.get("sid")
             if isinstance(sid, str) and re.fullmatch(r"SM[0-9a-fA-F]{32}", sid):
                 LOG.info("Confirmation SMS accepted by Twilio: %s", sid)
-            return "queued"
+            else:
+                sid = None
+            return delivery_state(data), sid, error_code(data)
     except HTTPError as exc:
         with exc:
             code = response_fields(exc).get("code")
             LOG.warning("Twilio confirmation SMS rejected: HTTP %d, error %s",
                         exc.code, code if isinstance(code, int) else "unavailable")
-            return "failed" if 400 <= exc.code < 500 else "unknown"
+            return ("failed" if 400 <= exc.code < 500 else "unknown"), None, code if type(code) is int else None
     except (URLError, TimeoutError):
         LOG.warning("Twilio confirmation SMS outcome unknown")
-        return "unknown"
+        return "unknown", None, None
+
+
+def check_delivery(config, sid):
+    if not re.fullmatch(r"SM[0-9a-fA-F]{32}", sid):
+        return None
+    account, _, token, _, _ = config
+    request = Request(f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages/{sid}.json",
+                      headers=request_headers(account, token))
+    try:
+        with build_opener(NoRedirect()).open(request, timeout=4) as response:
+            data = response_fields(response)
+            if data.get("sid") == sid and isinstance(data.get("status"), str):
+                return delivery_state(data), error_code(data)
+    except (URLError, TimeoutError):
+        return None
 
 
 def response_fields(response):

@@ -116,6 +116,12 @@ def initialize():
             CREATE UNIQUE INDEX IF NOT EXISTS occupied_slot
             ON requests(session, provider, slot) WHERE state = 'booked';
         """)
+        db.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(booking_texts)")}
+        if "message_sid" not in columns:
+            db.execute("ALTER TABLE booking_texts ADD COLUMN message_sid TEXT")
+        if "error_code" not in columns:
+            db.execute("ALTER TABLE booking_texts ADD COLUMN error_code INTEGER")
 
 
 def slots():
@@ -260,7 +266,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def record_confirmation_consent(self, db, request_id, agreed):
         if agreed and getattr(self, "patient", False) and confirmation_sms.settings():
-            db.execute("INSERT OR IGNORE INTO booking_texts VALUES (?, 'pending')", (request_id,))
+            db.execute("INSERT OR IGNORE INTO booking_texts(request_id, status) VALUES (?, 'pending')", (request_id,))
 
     def dispatch_confirmation(self, request_id):
         config = confirmation_sms.settings()
@@ -275,24 +281,48 @@ class Handler(BaseHTTPRequestHandler):
             with database() as db:
                 receipt = db.execute("SELECT receipt, amount_cents FROM demo_payments WHERE request_id = ?",
                                      (request_id,)).fetchone()
-            status = confirmation_sms.send(config, receipt=receipt)
+            status, sid, error_code = confirmation_sms.send(config, receipt=receipt)
             with database() as db:
-                db.execute("UPDATE booking_texts SET status = ? WHERE request_id = ?", (status, request_id))
+                db.execute("UPDATE booking_texts SET status = ?, message_sid = ?, error_code = ? WHERE request_id = ?",
+                           (status, sid, error_code, request_id))
 
     def confirmation_status(self, db, request_id):
-        row = db.execute("SELECT status FROM booking_texts WHERE request_id = ?", (request_id,)).fetchone()
+        row = db.execute("SELECT status, message_sid, error_code FROM booking_texts WHERE request_id = ?",
+                         (request_id,)).fetchone()
         if row:
+            status, sid, error_code = row
+            details = ""
+            config = confirmation_sms.settings()
+            if sid and config and status == "queued" and getattr(self, "patient", False):
+                if urlsplit(self.path).query == "check-text=1":
+                    checked = confirmation_sms.check_delivery(config, sid)
+                    if checked:
+                        status, error_code = checked
+                        db.execute("UPDATE booking_texts SET status = ?, error_code = ? WHERE request_id = ? AND status = 'queued'",
+                                   (status, error_code, request_id))
+                    else:
+                        details = '<p>Could not check delivery right now.</p>'
+                if status == "queued":
+                    details += f'<p><a href="/request/{request_id}?check-text=1">Check text delivery</a></p>'
+            if status == "failed" and error_code:
+                details += f'<p>Messaging error {int(error_code)}.</p>'
             messages = {
                 "queued": "Confirmation text queued for delivery.",
-                "failed": "The confirmation text could not be sent.",
+                "delivered": "The carrier reported that the confirmation text was delivered.",
+                "failed": "The confirmation text could not be delivered.",
                 "unknown": "We could not verify that the confirmation text was sent.",
                 "pending": "The confirmation text is pending.",
                 "sending": "Confirmation text is being sent.",
             }
-            return f'<p role="status">{messages[row["status"]]}</p>' if row["status"] in messages else ""
+            return f'<p role="status">{messages[status]}</p>{details}' if status in messages else ""
         if getattr(self, "patient", False):
-            reason = "No confirmation text was requested." if confirmation_sms.settings() else "Text confirmation is unavailable."
-            return f'<p role="status">{reason}</p>'
+            if confirmation_sms.settings():
+                consent_note = (f'<p>{esc(practice_name())} will send one text to the number you called from. '
+                                'Message and data rates may apply. Reply STOP to opt out or HELP for help.</p>')
+                return ('<p role="status">No confirmation text was requested.</p>' +
+                        form(f"/request/{request_id}/confirmation-text", "Text my confirmation",
+                             consent_note + field("confirm_sms", "yes")))
+            return '<p role="status">Text confirmation is unavailable.</p>'
         return ""
 
     def do_GET(self):
@@ -790,9 +820,22 @@ class Handler(BaseHTTPRequestHandler):
             return self.twilio_voice(data)
         self.patient = self.patient_session()
         if self.patient and not re.fullmatch(
-            r"/(?:handoff/[a-zA-Z0-9_-]{43}|request/[a-f0-9]{32}/(?:insurance|choose|book|nex-book|nex-verify))", path
+            r"/(?:handoff/[a-zA-Z0-9_-]{43}|request/[a-f0-9]{32}/(?:insurance|choose|book|nex-book|nex-verify|confirmation-text))", path
         ):
             return self.error_page("This action is reserved for the practice.", 403)
+        if (confirmation := re.fullmatch(r"/request/([a-f0-9]{32})/confirmation-text", path)):
+            request_id = confirmation[1]
+            if not self.patient:
+                return self.error_page("Open the link from your text to continue.", 403)
+            with database() as db:
+                booked = db.execute(
+                    "SELECT 1 FROM requests WHERE id = ? AND session = ? AND state = 'booked' AND booked_at IS NOT NULL",
+                    (request_id, self.demo)).fetchone()
+                if not booked:
+                    return self.error_page("This appointment could not be found.", 404)
+                self.record_confirmation_consent(db, request_id, data.get("confirm_sms") == ["yes"])
+            self.dispatch_confirmation(request_id)
+            return self.redirect(f"/request/{request_id}")
         insurance = re.fullmatch(r"/request/([a-f0-9]{32})/insurance", path)
         if (insurance and data.get("plan") == ["Aetna"]
                 and os.environ.get("EMPATHRA_STEDI_SANDBOX") == "1"):
