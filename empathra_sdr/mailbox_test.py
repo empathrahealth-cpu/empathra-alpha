@@ -52,7 +52,7 @@ def send_test(send_func=None):
         "This is the authorized Empathra SDR test email.\n\n"
         "Please reply with INTERESTED. The test system should record your reply "
         "and prevent any subsequent outreach to your address.\n\n"
-        text_signature()
+        + text_signature()
     )
     if send_func is not None:
         send_func(message)
