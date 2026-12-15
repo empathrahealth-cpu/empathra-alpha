@@ -1,0 +1,21 @@
+Hi {{first_name}},
+
+{{personalization_text}}I’m building Empathra for independent behavioral health practices, and I’m reaching out because I think the first call matters more than most technology gives it credit for.
+
+When someone finally decides to seek help, that first attempt to connect shouldn’t end in voicemail. Empathra is designed to help practices keep that first conversation moving while clinicians stay focused on the patients already in front of them.
+
+Emma is designed to answer in your practice’s name, ask for verbal consent before any text is sent, and help callers continue privately from their phones. Your practice reviews appointment requests before approving them.
+
+We’re inviting 20 independent practices into our Founding 20 alpha. There’s no charge for alpha participation, and you’ll have direct input into the product as we build it.
+
+If you’d be open to a brief conversation, I’d value your perspective. Just reply to this email.
+
+Anthony Clark
+Founder | Empathra Health
+https://empathra.ai
+sales@empathra.ai
+
+Empathra Health
+565 Level Creek Rd Suite A, Sugar Hill, GA 30518
+
+To opt out of future Empathra outreach, reply STOP or unsubscribe.
