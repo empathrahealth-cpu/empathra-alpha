@@ -55,8 +55,8 @@ Do not ask for SMS consent, say that a link will be sent, or direct the caller t
 
 def voice_dialogue(texting):
     practice = practice_name()
-    greeting = (f"Hi, thanks for calling {practice}. I'm Emma, the automated scheduling assistant. "
-                "This is a demo, so please keep personal and health details private. "
+    greeting = (f"Thanks for calling {practice}. I'm Emma. With automated scheduling, you can review "
+                "your options privately and decide what to share. Please keep health details off this demo call. "
                 "Would you like to find a counselor, change an appointment, or reach the practice?")
     instructions = (f"The practice's display name is {json.dumps(practice)}. Use this exact name when "
                     "identifying the practice or telling the caller who a text is from. Refer to yourself "
@@ -92,7 +92,7 @@ def text_result_reply(status):
 
 async def speak_script(voice, script):
     await voice.send_json({"type": "response.create", "response": {
-        "instructions": f"Say exactly this aloud, with a natural pause between sentences: {json.dumps(script)}",
+        "instructions": f"Read this entire script in one warm, continuous turn before listening: {json.dumps(script)}",
         "tool_choice": "none",
     }})
 
@@ -270,10 +270,10 @@ async def connect_voice(client, phone, start):
                                 "turn_detection": {"type": "server_vad", "threshold": 0.65,
                                                    "interrupt_response": False, "silence_duration_ms": 850}},
                       "output": {"format": {"type": "audio/pcmu"}, "voice": "marin", "speed": 0.88}},
-            "tools": [TOOL, TEXT_TOOL] if texting else [TOOL], "max_output_tokens": 220,
+            "tools": [TOOL, TEXT_TOOL] if texting else [TOOL], "max_output_tokens": 700,
         }})
+        playback = {"mark": None, "speaking": True, "needs_mark": False}
         await speak_script(voice, greeting)
-        playback = {"mark": None, "speaking": False, "needs_mark": False}
         tasks = [asyncio.create_task(forward_caller(phone, voice, playback)),
                  asyncio.create_task(forward_emma(client, phone, voice, start["streamSid"],
                                                   start["callSid"], playback, texting))]
@@ -335,9 +335,10 @@ def create_app():
         destination = f"http://127.0.0.1:{alpha.server_port}{request.rel_url}"
         async with request.app[CLIENT].request(request.method, destination, headers=headers,
                                               data=await request.read(), allow_redirects=False) as response:
-            forwarded = {name: response.headers[name] for name in (
+            forwarded = [(name, response.headers[name]) for name in (
                 "Content-Type", "Cache-Control", "Referrer-Policy", "Content-Security-Policy",
-                "Set-Cookie", "Location") if name in response.headers}
+                "Location") if name in response.headers]
+            forwarded.extend(("Set-Cookie", cookie) for cookie in response.headers.getall("Set-Cookie", []))
             return web.Response(status=response.status, headers=forwarded, body=await response.read())
 
     async def close_alpha(app):

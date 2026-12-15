@@ -25,6 +25,11 @@ from stedi_sandbox import check_aetna
 
 ROOT = Path(__file__).resolve().parent
 FIGMA_CALLER = ROOT / "figma-caller" / "dist"
+PRACTICE_VIEWS = {
+    "/queue": "dashboard", "/live-calls": "calls", "/scheduling": "schedule",
+    "/providers": "providers", "/forms": "forms", "/settings": "settings",
+    "/provider-mobile": "mobile",
+}
 PROVIDERS = {
     "maria": ("Maria Rivera, LCSW", "Anxiety, burnout, life transitions", "Aetna · Self-pay", "Aetna"),
     "james": ("James Chen, LMHC", "Relationships, couples, life transitions", "Cigna · Self-pay", "Cigna"),
@@ -257,6 +262,32 @@ class Handler(BaseHTTPRequestHandler):
         with database() as db:
             return db.execute("SELECT 1 FROM patient_sessions WHERE session = ?", (self.demo,)).fetchone() is not None
 
+    def practice_access(self):
+        key = os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")
+        if len(key) < 24:
+            return False
+        cookie = SimpleCookie()
+        cookie.load(self.headers.get("Cookie", ""))
+        signed = cookie.get("empathra_practice")
+        if not signed or not re.fullmatch(r"[0-9]{10}\.[a-f0-9]{64}", signed.value):
+            return False
+        expires, signature = signed.value.split(".")
+        expected = hmac.new(key.encode(), f"{self.demo}.{expires}".encode(), hashlib.sha256).hexdigest()
+        return int(expires) > time.time() and hmac.compare_digest(signature, expected)
+
+    def open_practice_access(self, data):
+        key = os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")
+        submitted = data.get("access_key", [""])[0]
+        if len(key) < 24 or not hmac.compare_digest(key.encode(), submitted.encode()):
+            return self.error_page("Practice access could not be verified.", 403)
+        expires = int(time.time()) + 8 * 3600
+        signature = hmac.new(key.encode(), f"{self.demo}.{expires}".encode(), hashlib.sha256).hexdigest()
+        self.send_response(303)
+        self.send_header("Location", "/live-calls")
+        self.send_header("Set-Cookie", f"empathra_demo={self.demo}; Path=/; HttpOnly; SameSite=Strict")
+        self.send_header("Set-Cookie", f"empathra_practice={expires}.{signature}; Path=/; HttpOnly; Secure; SameSite=Strict")
+        self.end_headers()
+
     def confirmation_checkbox(self):
         if not getattr(self, "patient", False):
             return ""
@@ -379,7 +410,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(page("From first call to next step", f"<div class='grid'>{cards}</div>",
                                    "Run a call scenario and follow it through intake, review, or scheduling."))
         with database() as db:
-            if path == "/queue":
+            if path in PRACTICE_VIEWS:
+                practice_access = self.practice_access()
                 rows = db.execute(
                     """SELECT requests.*, demo_coverage.plan AS coverage_plan,
                               stedi_results.outcome AS stedi_outcome, demo_payments.amount_cents AS payment_amount, nexhealth_bookings.appointment_id AS nex_id FROM requests
@@ -387,15 +419,19 @@ class Handler(BaseHTTPRequestHandler):
                        LEFT JOIN stedi_results ON stedi_results.request_id = requests.id
                        LEFT JOIN demo_payments ON demo_payments.request_id = requests.id
                        LEFT JOIN nexhealth_bookings ON nexhealth_bookings.request_id = requests.id AND nexhealth_bookings.verified = 1
-                       WHERE session = ? ORDER BY requests.rowid DESC""",
-                                  (self.demo,)).fetchall()
+                       WHERE session = ? OR (? AND EXISTS(
+                           SELECT 1 FROM phone_intake_links WHERE request_id = requests.id))
+                       ORDER BY requests.rowid DESC""",
+                                  (self.demo, practice_access)).fetchall()
                 phone = db.execute(
                     """SELECT calls.call_sid, calls.intent, requests.id, requests.session, requests.state, requests.slot,
+                              usage.answered_at,
                               EXISTS(SELECT 1 FROM phone_texts AS texts WHERE texts.call_sid = calls.call_sid
                                      AND texts.status IN ('sending', 'queued') AND texts.expires >= unixepoch()) AS text_pending
                        FROM phone_calls AS calls
                        LEFT JOIN phone_intake_links AS links ON links.call_sid = calls.call_sid
                        LEFT JOIN requests ON requests.id = links.request_id
+                       LEFT JOIN call_usage AS usage ON usage.call_sid = calls.call_sid
                        WHERE calls.intent IS NOT NULL ORDER BY calls.rowid DESC LIMIT 20"""
                 ).fetchall()
                 dashboard = FIGMA_CALLER / "dashboard.html"
@@ -405,16 +441,22 @@ class Handler(BaseHTTPRequestHandler):
                     count = db.execute("SELECT count(*) FROM call_usage WHERE answered_at >= ? AND answered_at <= ?",
                                        (int(month_start.timestamp()), int(today.timestamp()))).fetchone()[0]
                     model = self.dashboard_data(rows, phone, today.strftime("%B"), count)
+                    model.update({
+                        "view": PRACTICE_VIEWS[path], "practice": practice_name(), "today": today.date().isoformat(),
+                        "providers": [{"id": ident, "name": provider[0], "specialties": provider[1],
+                                       "payment": provider[2]} for ident, provider in PROVIDERS.items()],
+                        "practiceAccess": practice_access,
+                        "canSignIn": len(os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")) >= 24,
+                        "handoffEnabled": os.environ.get("EMPATHRA_SMS_ENABLED") == "1",
+                        "confirmationEnabled": bool(confirmation_sms.settings()),
+                        "nexHealthEnabled": os.environ.get("EMPATHRA_NEXHEALTH_SANDBOX") == "1",
+                    })
                     return self.reply(dashboard.read_text().replace(
                         "EMPATHRA_DASHBOARD_DATA", esc(json.dumps(model))))
-                return self.reply(self.queue(rows, phone))
+                return self.reply(self.schedule([row for row in rows if row["state"] == "booked"])
+                                  if path == "/scheduling" else self.queue(rows, phone))
             if path == "/remittance":
                 return self.reply(self.remittance(db))
-            if path == "/scheduling":
-                rows = db.execute(
-                    "SELECT * FROM requests WHERE session = ? AND state = 'booked' ORDER BY slot",
-                    (self.demo,)).fetchall()
-                return self.reply(self.schedule(rows))
             match = re.fullmatch(r"/request/([a-f0-9]{32})", path)
             if match:
                 row = db.execute("SELECT * FROM requests WHERE id = ? AND session = ?",
@@ -426,6 +468,7 @@ class Handler(BaseHTTPRequestHandler):
     def dashboard_data(self, rows, phone, month, calls):
         requests = []
         appointments = []
+        requests_by_id = {}
         for row in rows:
             path = f'/request/{row["id"]}'
             _, name, need, insurance = SCENARIOS[row["scenario"]]
@@ -442,25 +485,30 @@ class Handler(BaseHTTPRequestHandler):
             elif plan == "Self-pay" and row["state"] == "ready":
                 payment = f"Test deposit due · {money(DEMO_DEPOSIT_CENTS)}"
             nex = f'NexHealth sandbox #{row["nex_id"]}' if row["nex_id"] else ""
-            actions = [{"label": "Open caller view", "path": path}]
+            actions = ([{"label": "Open caller view", "path": path}] if row["session"] == self.demo else [])
             if row["state"] == "review":
                 actions[:0] = [{"label": label, "path": path + "/" + label.lower()}
                                for label in ("Approve", "Decline")]
             elif row["state"] == "handoff":
                 actions.insert(0, {"label": "Acknowledge handoff", "path": path + "/acknowledge"})
-            requests.append({"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment, nex) if x),
-                             "status": STATUS[row["state"]], "actions": actions})
-            if row["state"] == "booked":
+            item = {"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment, nex) if x),
+                    "status": STATUS[row["state"]], "actions": actions, "provider": row["provider"],
+                    "state": row["state"], "needs": need}
+            requests.append(item)
+            requests_by_id[row["id"]] = item
+            if row["state"] == "booked" and row["slot"]:
                 appointments.append({"title": name, "detail": f'{display_slot(row["slot"])} · {provider}',
-                                     "status": "Confirmed", "actions": actions, "slot": row["slot"], "payment": payment or nex})
+                                     "status": "Confirmed", "actions": actions, "slot": row["slot"],
+                                     "provider": row["provider"], "payment": payment or nex})
 
         activity = []
         for row in phone:
             actions = []
             if row["id"]:
                 status = STATUS[row["state"]]
-                if row["session"] == self.demo:
-                    actions.append({"label": status, "path": f'/request/{row["id"]}'})
+                linked = requests_by_id.get(row["id"])
+                if linked:
+                    actions = linked["actions"]
             elif row["text_pending"]:
                 status = "Waiting for caller to open text link"
             elif row["intent"] in {"new_client", "reschedule"}:
@@ -469,7 +517,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 status = "Needs staff follow-up"
             activity.append({"title": PHONE_INTENTS[row["intent"]], "status": status, "actions": actions,
-                             "detail": display_slot(row["slot"]) if row["slot"] and row["session"] == self.demo else ""})
+                             "detail": requests_by_id.get(row["id"], {}).get("detail", ""),
+                             "time": (datetime.fromtimestamp(row["answered_at"], ZoneInfo("America/New_York"))
+                                      .strftime("%b %d · %I:%M %p ET") if row["answered_at"] else ""),
+                             "state": row["state"] or row["intent"]})
 
         unhandled = sum(row["intent"] == "staff" for row in phone)
         return {
@@ -839,6 +890,8 @@ class Handler(BaseHTTPRequestHandler):
             r"/(?:handoff/[a-zA-Z0-9_-]{43}|request/[a-f0-9]{32}/(?:insurance|choose|book|nex-book|nex-verify|confirmation-text))", path
         ):
             return self.error_page("This action is reserved for the practice.", 403)
+        if path == "/practice-access":
+            return self.open_practice_access(data)
         if (confirmation := re.fullmatch(r"/request/([a-f0-9]{32})/confirmation-text", path)):
             request_id = confirmation[1]
             if not self.patient:
@@ -1055,6 +1108,10 @@ class Handler(BaseHTTPRequestHandler):
     def change(self, db, request_id, action, data):
         row = db.execute("SELECT * FROM requests WHERE id = ? AND session = ?",
                          (request_id, self.demo)).fetchone()
+        if row is None and action in {"approve", "decline"} and self.practice_access():
+            row = db.execute("""SELECT requests.* FROM requests JOIN phone_intake_links
+                                ON request_id = requests.id WHERE requests.id = ? AND state = 'review'""",
+                             (request_id,)).fetchone()
         if row is None:
             return None
         state = row["state"]
