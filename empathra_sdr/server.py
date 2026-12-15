@@ -1,53 +1,169 @@
-"""Minimal deployment status endpoint. No prospects, email or auth secrets exposed.
+"""Private read-only SDR dashboard. Not a sending service.
 
-This is a safe infrastructure placeholder, NOT the eventual SDR dashboard.
+Protected using HTTP Basic authentication over Render's HTTPS frontend.
+No patient data. No prospect imports or mutation routes.
 """
+import base64
+import hmac
+import html
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
+
+try:
+    import psycopg
+except ImportError:
+    psycopg = None
+
+
+def load_metrics():
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url:
+        return None, [], "Database connection not configured"
+    if psycopg is None:
+        return None, [], "PostgreSQL driver not installed"
+    try:
+        with psycopg.connect(url, connect_timeout=4) as conn:
+            # Database is intentionally read only from this service.
+            with conn.cursor() as cur:
+                cur.execute("SELECT to_regclass('public.prospects')")
+                if cur.fetchone()[0] is None:
+                    return None, [], "Database connected; prospect tables not initialized"
+                cur.execute("""
+                  SELECT COUNT(*), COUNT(*) FILTER (WHERE approved = true),
+                  COUNT(*) FILTER (WHERE suppressed = true)
+                  FROM prospects
+                """)
+                total, approved, suppressed = cur.fetchone()
+                cur.execute("""
+                  SELECT COUNT(*) FILTER (WHERE action='sent'),
+                  COUNT(*) FILTER (WHERE action='reply')
+                  FROM activity
+                """)
+                sent, replies = cur.fetchone()
+                cur.execute("""
+                  SELECT practice_name, email, county, approved, suppressed
+                  FROM prospects ORDER BY id DESC LIMIT 25
+                """)
+                leads = cur.fetchall()
+                return {
+                    "prospects": total, "approved": approved, "suppressed": suppressed,
+                    "sent": sent, "replies": replies, "founding": "—",
+                    "demos": "—"
+                }, leads, "Connected to development database"
+    except Exception:
+        return None, [], "Database not ready or schema unavailable"
+
+
+def page():
+    metrics, rows, state = load_metrics()
+    values = metrics or {
+        "prospects": "—", "approved": "—", "suppressed": "—",
+        "sent": "—", "replies": "—", "founding": "—", "demos": "—"
+    }
+    stat_cards = "".join(
+        '<div class="stat"><div class="label">' + html.escape(label) +
+        '</div><strong>' + html.escape(str(values[key])) + '</strong></div>'
+        for key, label in [
+            ("prospects", "Prospects"), ("approved", "Approved contacts"),
+            ("sent", "Emails sent"), ("replies", "Replies"),
+            ("demos", "Demos booked"), ("founding", "Founding practices")
+        ]
+    )
+    if rows:
+        entries = "".join(
+            "<tr><td>" + html.escape(str(row[0])) + "</td><td>" +
+            html.escape(str(row[1])) + "</td><td>" +
+            html.escape(str(row[2])) + "</td><td>" +
+            ("Suppressed" if row[4] else "Approved" if row[3] else "Awaiting review") +
+            "</td></tr>" for row in rows
+        )
+    else:
+        entries = '<tr><td colspan="4" class="empty">No verified prospects loaded. The research automation is not yet connected to this database.</td></tr>'
+    return ("""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Empathra SDR | Private dashboard</title>
+<style>
+:root{font-family:Inter,system-ui,Arial,sans-serif;color:#302052;background:#f4f0fa}
+*{box-sizing:border-box}body{margin:0;min-height:100vh}.shell{max-width:1180px;margin:auto;padding:28px 24px 60px}
+header{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:34px;flex-wrap:wrap}
+.brand{font-size:21px;font-weight:800;color:#53338b}.brand small{display:block;color:#8a75a2;font-size:11px;letter-spacing:2px}
+.pill{border:1px solid #dccded;border-radius:999px;padding:9px 14px;font-size:12px;background:#fff}
+h1{font-size:32px;margin:0 0 10px}p{color:#756786;line-height:1.6}.intro{margin-bottom:26px}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}.stat{border:1px solid #e8e0f2;background:#fff;border-radius:18px;padding:22px;box-shadow:0 6px 18px #2f20510a}
+.stat .label{font-size:13px;color:#796e88}.stat strong{display:block;font-size:36px;margin-top:13px}
+.section{margin-top:24px;background:#fff;border:1px solid #e8e0f2;border-radius:20px;padding:24px;overflow:auto}
+h2{font-size:18px;margin:0 0 14px}.sub{font-size:13px;color:#6d6080}.disabled{color:#7944bd;font-weight:700}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}th,td{padding:14px;border-bottom:1px solid #eee8f5}th{color:#7b6d91;background:#fbf9ff}.empty{padding:26px;color:#867795;text-align:center}
+footer{margin-top:24px;font-size:12px;color:#867795}
+@media(max-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:27px}.stat strong{font-size:29px}}
+</style></head><body><main class="shell">
+<header><div class="brand"><small>EMPATHRA</small>SDR Command Center</div>
+<div class="pill">sales@empathra.ai · Founding 20</div></header>
+<div class="intro"><h1>Founding 20 pipeline</h1><p>Private recruitment dashboard for independent behavioral health practices.</p>
+<div class="pill">""" + html.escape(state) + """ · <span class="disabled">Outbound sending OFF</span></div></div>
+<div class="grid">""" + stat_cards + """</div>
+<section class="section"><h2>Recent prospects</h2>
+<p class="sub">Only verified, reviewed prospects will appear here. Never upload patient data.</p>
+<table><thead><tr><th>Practice</th><th>Public email</th><th>County</th><th>Status</th></tr></thead><tbody>""" +
+entries + """</tbody></table></section>
+<section class="section"><h2>Launch controls</h2>
+<p>Campaign delivery disabled. Secure mailbox verification, durable production database,
+suppression handling, approved recipients and compliant email footer must be tested before launch.</p></section>
+<footer>Empathra Health · Internal development dashboard · Do not use for patient information</footer>
+</main></body></html>""")
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         route = urlsplit(self.path).path.rstrip("/") or "/"
         if route == "/healthz":
-            payload = json.dumps({"ok": True, "component": "empathra-sdr"}).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-        elif route == "/":
-            payload = ("""
-<!doctype html><html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="robots" content="noindex,nofollow">
-<title>Empathra SDR · Setup</title>
-<style>body{margin:0;background:#f3effb;color:#302052;font:16px system-ui,sans-serif;min-height:100vh;display:grid;place-items:center}
-main{background:white;border-radius:20px;max-width:600px;padding:36px;box-shadow:0 10px 40px #30205212;margin:24px}
-h1{margin-top:0}span{color:#6945bd;font-weight:700}p{line-height:1.55}</style>
-</head><body><main><span>EMPATHRA</span><h1>SDR infrastructure</h1>
-<p>This separate service is installed for setup and testing only.</p>
-<p><strong>Outbound sending is disabled.</strong> No prospect information is served on this public page.</p>
-<p>The actual SDR dashboard requires private authentication and durable storage before launch.</p>
-</main></body></html>""").encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-        else:
-            payload = json.dumps({"ok": False, "component": "empathra-sdr", "error": "unknown_path", "requested_path": route[:120]}).encode()
-            self.send_response(404)
-            self.send_header("Content-Type", "application/json")
+            self.reply(200, "application/json",
+                       json.dumps({"ok": True, "component": "empathra-sdr"}).encode())
+            return
+        if route != "/":
+            self.reply(404, "application/json", b'{"error":"not_found"}')
+            return
+        secret = os.getenv("SDR_ADMIN_PASSWORD", "")
+        if not secret:
+            self.reply(503, "text/plain; charset=utf-8",
+                       b"Private dashboard not configured. Set SDR_ADMIN_PASSWORD in Render.")
+            return
+        auth = self.headers.get("Authorization", "")
+        authenticated = False
+        if auth.startswith("Basic "):
+            try:
+                data = base64.b64decode(auth[6:], validate=True).decode("utf-8")
+                username, password = data.split(":", 1)
+                authenticated = hmac.compare_digest(username, "admin") and hmac.compare_digest(password, secret)
+            except (ValueError, UnicodeDecodeError):
+                pass
+        if not authenticated:
+            self.send_response(401)
+            self.send_header("WWW-Authenticate", 'Basic realm="Empathra SDR Private Dashboard"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.reply(200, "text/html; charset=utf-8", page().encode("utf-8"))
+
+    def reply(self, status, mime, payload):
+        self.send_response(status)
+        self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
 
     def log_message(self, fmt, *args):
-        # Avoid leaking arbitrary requested URLs or query strings into deployment logs.
         pass
 
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "10000"))
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
