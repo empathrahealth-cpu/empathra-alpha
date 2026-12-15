@@ -12,6 +12,8 @@ import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+PERSISTENCE_CHECK = 'Not tested'
+
 try:
     import psycopg
 except ImportError:
@@ -82,6 +84,7 @@ def load_metrics():
 
 def page():
     metrics, rows, state = load_metrics()
+    state += ' · Suppression persistence: ' + PERSISTENCE_CHECK
     values = metrics or {
         "prospects": "—", "approved": "—", "suppressed": "—",
         "sent": "—", "replies": "—", "founding": "—", "demos": "—"
@@ -189,6 +192,26 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def startup_suppression_check():
+    global PERSISTENCE_CHECK
+    if os.getenv("SDR_VERIFY_PERSISTENCE", "false").lower() != "true":
+        PERSISTENCE_CHECK = "Not enabled"
+        return
+    if not os.getenv("DATABASE_URL", "").strip() or psycopg is None:
+        PERSISTENCE_CHECK = "Database unavailable"
+        return
+    try:
+        from suppression import verify_persistence
+        dburl = os.environ["DATABASE_URL"]
+        verify_persistence(lambda: psycopg.connect(dburl, connect_timeout=5))
+        PERSISTENCE_CHECK = "PASS"
+        print("Suppression persistence check PASS", flush=True)
+    except Exception:
+        PERSISTENCE_CHECK = "FAILED"
+        print("Suppression persistence check FAILED", flush=True)
+
+
 if __name__ == "__main__":
     initialize_dev_schema()
+    startup_suppression_check()
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
