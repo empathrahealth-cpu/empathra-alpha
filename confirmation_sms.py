@@ -21,19 +21,29 @@ def public_origin():
     return None
 
 
-def settings():
+def message_settings(recipient):
     account = os.environ.get("TWILIO_ACCOUNT_SID", "")
     service = os.environ.get("TWILIO_MESSAGING_SERVICE_SID", "")
     token = os.environ.get("TWILIO_AUTH_TOKEN", "")
     sender = os.environ.get("EMPATHRA_TWILIO_NUMBER", "")
-    recipient = os.environ.get("EMPATHRA_TEST_CALLER", "")
-    if (os.environ.get("EMPATHRA_CONFIRMATION_SMS_ENABLED") == "1"
-            and os.environ.get("EMPATHRA_SMS_ENABLED") == "1"
+    if (os.environ.get("EMPATHRA_SMS_ENABLED") == "1"
             and re.fullmatch(r"AC[0-9a-fA-F]{32}", account)
             and re.fullmatch(r"MG[0-9a-fA-F]{32}", service)
             and re.fullmatch(r"\+[1-9][0-9]{7,14}", sender)
             and re.fullmatch(r"\+[1-9][0-9]{7,14}", recipient) and token and public_origin()):
         return account, service, token, sender, recipient
+    return None
+
+
+def settings():
+    if os.environ.get("EMPATHRA_CONFIRMATION_SMS_ENABLED") == "1":
+        return message_settings(os.environ.get("EMPATHRA_TEST_CALLER", ""))
+    return None
+
+
+def therapist_settings():
+    if len(os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")) >= 24:
+        return message_settings(os.environ.get("EMPATHRA_THERAPIST_ALERT_NUMBER", ""))
     return None
 
 
@@ -62,12 +72,23 @@ def error_code(data):
 
 
 def send(config, *, reschedule_url, receipt=None):
-    account, service, token, sender, recipient = config
     body = f"{practice_name()}: Your demo appointment is confirmed."
     if receipt:
         amount = receipt["amount_cents"] / 100
         body += f' Test deposit ${amount:.2f}, receipt {receipt["receipt"]}. No money moved.'
     body += f" Reschedule: {reschedule_url} Reply STOP to opt out or HELP for help."
+    return send_message(config, body)
+
+
+def send_therapist_alert(config):
+    return send_message(config, (
+        f"{practice_name()}: A new appointment request needs your review. "
+        f"Review and approve: {public_origin()}/provider-review Reply STOP to opt out or HELP for help."
+    ))
+
+
+def send_message(config, body):
+    account, service, token, sender, recipient = config
     message = urlencode({
         "MessagingServiceSid": service, "From": sender, "To": recipient,
         "Body": body,
@@ -81,18 +102,18 @@ def send(config, *, reschedule_url, receipt=None):
             data = response_fields(response)
             sid = data.get("sid")
             if isinstance(sid, str) and re.fullmatch(r"SM[0-9a-fA-F]{32}", sid):
-                LOG.info("Confirmation SMS accepted by Twilio: %s", sid)
+                LOG.info("SMS accepted by Twilio: %s", sid)
             else:
                 sid = None
             return delivery_state(data), sid, error_code(data)
     except HTTPError as exc:
         with exc:
             code = response_fields(exc).get("code")
-            LOG.warning("Twilio confirmation SMS rejected: HTTP %d, error %s",
+            LOG.warning("Twilio SMS rejected: HTTP %d, error %s",
                         exc.code, code if isinstance(code, int) else "unavailable")
             return ("failed" if 400 <= exc.code < 500 else "unknown"), None, code if type(code) is int else None
     except (URLError, TimeoutError):
-        LOG.warning("Twilio confirmation SMS outcome unknown")
+        LOG.warning("Twilio SMS outcome unknown")
         return "unknown", None, None
 
 

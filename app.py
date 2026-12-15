@@ -121,6 +121,9 @@ def initialize():
                 request_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL,
                 reschedule_requested INTEGER
             );
+            CREATE TABLE IF NOT EXISTS therapist_alerts (
+                request_id TEXT PRIMARY KEY, status TEXT NOT NULL, message_sid TEXT, error_code INTEGER
+            );
             CREATE TABLE IF NOT EXISTS phone_texts (
                 call_sid TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
                 expires INTEGER NOT NULL, status TEXT NOT NULL
@@ -287,7 +290,8 @@ class Handler(BaseHTTPRequestHandler):
         expires = int(time.time()) + 8 * 3600
         signature = hmac.new(key.encode(), f"{self.demo}.{expires}".encode(), hashlib.sha256).hexdigest()
         self.send_response(303)
-        self.send_header("Location", "/live-calls")
+        destination = "/provider-mobile" if data.get("destination") == ["provider-review"] else "/live-calls"
+        self.send_header("Location", destination)
         self.send_header("Set-Cookie", f"empathra_demo={self.demo}; Path=/; HttpOnly; SameSite=Strict")
         self.send_header("Set-Cookie", f"empathra_practice={expires}.{signature}; Path=/; HttpOnly; Secure; SameSite=Strict")
         self.end_headers()
@@ -332,6 +336,22 @@ class Handler(BaseHTTPRequestHandler):
             status, sid, error_code = confirmation_sms.send(config, reschedule_url=link, receipt=receipt)
             with database() as db:
                 db.execute("UPDATE booking_texts SET status = ?, message_sid = ?, error_code = ? WHERE request_id = ?",
+                           (status, sid, error_code, request_id))
+
+    def dispatch_therapist_alert(self, request_id):
+        config = confirmation_sms.therapist_settings()
+        if not config:
+            return
+        with database() as db:
+            claimed = db.execute(
+                """UPDATE therapist_alerts SET status = 'sending'
+                   WHERE request_id = ? AND status = 'pending' AND EXISTS(
+                       SELECT 1 FROM requests WHERE id = ? AND state = 'review')""",
+                (request_id, request_id)).rowcount
+        if claimed:
+            status, sid, error_code = confirmation_sms.send_therapist_alert(config)
+            with database() as db:
+                db.execute("UPDATE therapist_alerts SET status = ?, message_sid = ?, error_code = ? WHERE request_id = ?",
                            (status, sid, error_code, request_id))
 
     def confirmation_status(self, db, request_id):
@@ -418,7 +438,19 @@ class Handler(BaseHTTPRequestHandler):
         if re.fullmatch(r"/assets/(empathra-logo|empathra-mark|maria|james|sarah)\.png", path):
             return self.reply((ROOT / path.lstrip("/")).read_bytes(), mime="image/png")
         self.patient = self.patient_session()
-        if self.patient and not re.fullmatch(r"/request/[a-f0-9]{32}", path):
+        if path == "/provider-review":
+            if self.practice_access():
+                return self.redirect("/provider-mobile")
+            if len(os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")) < 24:
+                return self.reply(page("Practice access unavailable", card(
+                    "Provider review", "<p>Contact the practice administrator for access.</p>"), view="patient"), 403)
+            password = ('<p><label>Practice access key '
+                        '<input name="access_key" type="password" required autocomplete="current-password"></label></p>')
+            return self.reply(page("Open the practice review queue", card(
+                "Provider sign-in", form("/practice-access", "Open review queue",
+                                         password + field("destination", "provider-review"))), view="patient"))
+        if (self.patient and not re.fullmatch(r"/request/[a-f0-9]{32}", path)
+                and not (path in PRACTICE_VIEWS and self.practice_access())):
             return self.error_page("Open the link from your text to continue.", 403)
         if path == "/":
             descriptions = [
@@ -438,12 +470,14 @@ class Handler(BaseHTTPRequestHandler):
                 rows = db.execute(
                     """SELECT requests.*, demo_coverage.plan AS coverage_plan,
                               stedi_results.outcome AS stedi_outcome, demo_payments.amount_cents AS payment_amount,
-                              nexhealth_bookings.appointment_id AS nex_id, appointment_links.reschedule_requested FROM requests
+                              nexhealth_bookings.appointment_id AS nex_id, appointment_links.reschedule_requested,
+                              therapist_alerts.status AS therapist_alert_status FROM requests
                        LEFT JOIN demo_coverage ON demo_coverage.request_id = requests.id
                        LEFT JOIN stedi_results ON stedi_results.request_id = requests.id
                        LEFT JOIN demo_payments ON demo_payments.request_id = requests.id
                        LEFT JOIN nexhealth_bookings ON nexhealth_bookings.request_id = requests.id AND nexhealth_bookings.verified = 1
                        LEFT JOIN appointment_links ON appointment_links.request_id = requests.id
+                       LEFT JOIN therapist_alerts ON therapist_alerts.request_id = requests.id
                        WHERE session = ? OR (? AND EXISTS(
                            SELECT 1 FROM phone_intake_links WHERE request_id = requests.id))
                        ORDER BY requests.rowid DESC""",
@@ -517,7 +551,11 @@ class Handler(BaseHTTPRequestHandler):
             elif row["state"] == "handoff":
                 actions.insert(0, {"label": "Acknowledge handoff", "path": path + "/acknowledge"})
             status = "Reschedule requested" if row["reschedule_requested"] else STATUS[row["state"]]
-            item = {"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment, nex) if x),
+            alert = {
+                "queued": "Therapist text queued", "delivered": "Therapist text delivered",
+                "failed": "Therapist text failed", "unknown": "Therapist text status unconfirmed",
+            }.get(row["therapist_alert_status"])
+            item = {"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment, nex, alert) if x),
                     "status": status, "actions": actions, "provider": row["provider"],
                     "state": row["state"], "needs": need}
             requests.append(item)
@@ -914,12 +952,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error_page("Choose one review decision.", 400)
             return self.therapist_demo(preview[1], decision=decision[0])
         self.patient = self.patient_session()
-        if self.patient and not re.fullmatch(
-            r"/(?:handoff/[a-zA-Z0-9_-]{43}|request/[a-f0-9]{32}/(?:insurance|choose|book|nex-book|nex-verify|confirmation-text))", path
-        ):
-            return self.error_page("This action is reserved for the practice.", 403)
         if path == "/practice-access":
             return self.open_practice_access(data)
+        if self.patient and not re.fullmatch(
+            r"/(?:handoff/[a-zA-Z0-9_-]{43}|request/[a-f0-9]{32}/(?:insurance|choose|book|nex-book|nex-verify|confirmation-text))", path
+        ) and not (re.fullmatch(r"/request/[a-f0-9]{32}/(?:approve|decline)", path) and self.practice_access()):
+            return self.error_page("This action is reserved for the practice.", 403)
         if (confirmation := re.fullmatch(r"/request/([a-f0-9]{32})/confirmation-text", path)):
             request_id = confirmation[1]
             if not self.patient:
@@ -975,6 +1013,8 @@ class Handler(BaseHTTPRequestHandler):
         if destination:
             if (booking := re.fullmatch(r"/request/([a-f0-9]{32})/book", path)):
                 self.dispatch_confirmation(booking[1])
+            elif (choice := re.fullmatch(r"/request/([a-f0-9]{32})/choose", path)):
+                self.dispatch_therapist_alert(choice[1])
             elif path.startswith("/handoff/") and data.get("confirm_sms") == ["yes"]:
                 self.dispatch_confirmation(destination.rsplit("/", 1)[1])
             return self.redirect(destination)
@@ -1233,6 +1273,9 @@ class Handler(BaseHTTPRequestHandler):
                 next_state = "review" if outcome in {"needs review", "unavailable"} else "ready"
             db.execute("UPDATE requests SET provider = ?, state = ? WHERE id = ?",
                        (provider, next_state, request_id))
+            if phone and self.patient and next_state == "review" and confirmation_sms.therapist_settings():
+                db.execute("INSERT OR IGNORE INTO therapist_alerts(request_id, status) VALUES (?, 'pending')",
+                           (request_id,))
             return destination
         transitions = {
             ("review", "approve"): "ready", ("review", "decline"): "declined",
