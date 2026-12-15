@@ -18,6 +18,29 @@ except ImportError:
     psycopg = None
 
 
+def initialize_dev_schema():
+    """Create empty development tables if DATABASE_URL is configured.
+
+    This never imports prospects or enables outbound delivery.
+    """
+    if os.getenv("SDR_INIT_DEV_SCHEMA", "false").lower() != "true":
+        return
+    url = os.getenv("DATABASE_URL", "").strip()
+    if not url or psycopg is None:
+        return
+    try:
+        schema_path = os.path.join(os.path.dirname(__file__), "schema.sql")
+        with open(schema_path, encoding="utf-8") as stream:
+            ddl = stream.read()
+        with psycopg.connect(url, connect_timeout=5) as conn:
+            conn.execute(ddl, prepare=False)
+            conn.commit()
+    except Exception:
+        # Keep the dashboard locked and the health endpoint available while
+        # configuration is incomplete; do not log connection-string details.
+        print("Development database initialization not yet available", flush=True)
+
+
 def load_metrics():
     url = os.getenv("DATABASE_URL", "").strip()
     if not url:
@@ -167,4 +190,5 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    initialize_dev_schema()
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
