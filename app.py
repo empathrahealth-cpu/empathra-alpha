@@ -117,6 +117,10 @@ def initialize():
             CREATE TABLE IF NOT EXISTS booking_texts (
                 request_id TEXT PRIMARY KEY, status TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS appointment_links (
+                request_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL,
+                reschedule_requested INTEGER
+            );
             CREATE TABLE IF NOT EXISTS phone_texts (
                 call_sid TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE,
                 expires INTEGER NOT NULL, status TEXT NOT NULL
@@ -216,7 +220,7 @@ def page(title, body, intro="", *, view="calls", step=None):
 
 class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
-        line = re.sub(r"(/(?:handoff|therapist-demo)/)[^\s]+", r"\1[redacted]", self.requestline)
+        line = re.sub(r"(/(?:handoff|therapist-demo|reschedule)/)[^\s]+", r"\1[redacted]", self.requestline)
         self.log_message('"%s" %s %s', line, str(code), str(size))
 
     def session(self):
@@ -293,9 +297,14 @@ class Handler(BaseHTTPRequestHandler):
             return ""
         if not confirmation_sms.settings():
             return '<p>Text confirmation is unavailable. Your confirmation will appear here after booking.</p>'
+        request = re.fullmatch(r"/request/([a-f0-9]{32})", urlsplit(self.path).path)
+        if request:
+            with database() as db:
+                if db.execute("SELECT 1 FROM booking_texts WHERE request_id = ?", (request[1],)).fetchone():
+                    return '<p>We’ll text your confirmation and reschedule link when your booking is complete.</p>'
         return ('<p><label><input type="checkbox" name="confirm_sms" value="yes"> '
                 f'Text me a confirmation from {esc(practice_name())} at the number I called from, '
-                'including my test receipt if I pay a deposit. Message and data rates may apply. '
+                'with a reschedule link and my test receipt if I pay a deposit. Message and data rates may apply. '
                 'Reply STOP to opt out or HELP for help.</label></p>')
 
     def record_confirmation_consent(self, db, request_id, agreed):
@@ -306,16 +315,21 @@ class Handler(BaseHTTPRequestHandler):
         config = confirmation_sms.settings()
         if not config:
             return
+        token = secrets.token_urlsafe(32)
         with database() as db:
             claimed = db.execute(
                 """UPDATE booking_texts SET status = 'sending' WHERE request_id = ? AND status = 'pending'
                    AND EXISTS(SELECT 1 FROM requests WHERE id = ? AND state = 'booked')""",
                 (request_id, request_id)).rowcount
+            if claimed:
+                db.execute("INSERT INTO appointment_links(request_id, token_hash, expires) VALUES (?, ?, ?)",
+                           (request_id, hashlib.sha256(token.encode()).hexdigest(), int(time.time()) + 14 * 86400))
         if claimed:
             with database() as db:
                 receipt = db.execute("SELECT receipt, amount_cents FROM demo_payments WHERE request_id = ?",
                                      (request_id,)).fetchone()
-            status, sid, error_code = confirmation_sms.send(config, receipt=receipt)
+            link = f"{confirmation_sms.public_origin()}/reschedule/{token}"
+            status, sid, error_code = confirmation_sms.send(config, reschedule_url=link, receipt=receipt)
             with database() as db:
                 db.execute("UPDATE booking_texts SET status = ?, message_sid = ?, error_code = ? WHERE request_id = ?",
                            (status, sid, error_code, request_id))
@@ -351,7 +365,7 @@ class Handler(BaseHTTPRequestHandler):
             return f'<p role="status">{messages[status]}</p>{details}' if status in messages else ""
         if getattr(self, "patient", False):
             if confirmation_sms.settings():
-                consent_note = (f'<p>{esc(practice_name())} will send one text to the number you called from. '
+                consent_note = (f'<p>{esc(practice_name())} will send one text with a reschedule link to the number you called from. '
                                 'Message and data rates may apply. Reply STOP to opt out or HELP for help.</p>')
                 return ('<p role="status">No confirmation text was requested.</p>' +
                         form(f"/request/{request_id}/confirmation-text", "Text my confirmation",
@@ -362,6 +376,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.demo = self.session()
         path = urlsplit(self.path).path
+        if (manage := re.fullmatch(r"/reschedule/([a-zA-Z0-9_-]{43})", path)):
+            return self.appointment_reschedule(manage[1])
         if path == "/therapist-demo":
             return self.reply(page(
                 "Therapist phone demo", card("New client review", form(path, "Start demo")),
@@ -387,8 +403,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.error_page("This asset could not be found.", 404)
         handoff = re.fullmatch(r"/handoff/([a-zA-Z0-9_-]{43})", path)
         if handoff:
+            body = form(path, "Open my request")
+            if confirmation_sms.settings():
+                notice = (f'<p>{esc(practice_name())} can send one appointment confirmation with a reschedule link '
+                          'and any test deposit receipt to the number you called from. Message and data rates may apply. '
+                          'Reply STOP to opt out or HELP for help.</p>')
+                body = (notice + form(path, "Open request and get a confirmation text", field("confirm_sms", "yes")) +
+                        form(path, "Open request without confirmation texts", css="secondary"))
             return self.reply(page("Continue your request",
-                                   card(esc(practice_name()), form(path, "Open my request")),
+                                   card(esc(practice_name()), body),
                                    "Fictional demo. Use sample information only.", view="patient"))
         if path == "/style.css":
             return self.reply((ROOT / "style.css").read_text(), mime="text/css")
@@ -414,11 +437,13 @@ class Handler(BaseHTTPRequestHandler):
                 practice_access = self.practice_access()
                 rows = db.execute(
                     """SELECT requests.*, demo_coverage.plan AS coverage_plan,
-                              stedi_results.outcome AS stedi_outcome, demo_payments.amount_cents AS payment_amount, nexhealth_bookings.appointment_id AS nex_id FROM requests
+                              stedi_results.outcome AS stedi_outcome, demo_payments.amount_cents AS payment_amount,
+                              nexhealth_bookings.appointment_id AS nex_id, appointment_links.reschedule_requested FROM requests
                        LEFT JOIN demo_coverage ON demo_coverage.request_id = requests.id
                        LEFT JOIN stedi_results ON stedi_results.request_id = requests.id
                        LEFT JOIN demo_payments ON demo_payments.request_id = requests.id
                        LEFT JOIN nexhealth_bookings ON nexhealth_bookings.request_id = requests.id AND nexhealth_bookings.verified = 1
+                       LEFT JOIN appointment_links ON appointment_links.request_id = requests.id
                        WHERE session = ? OR (? AND EXISTS(
                            SELECT 1 FROM phone_intake_links WHERE request_id = requests.id))
                        ORDER BY requests.rowid DESC""",
@@ -491,22 +516,23 @@ class Handler(BaseHTTPRequestHandler):
                                for label in ("Approve", "Decline")]
             elif row["state"] == "handoff":
                 actions.insert(0, {"label": "Acknowledge handoff", "path": path + "/acknowledge"})
+            status = "Reschedule requested" if row["reschedule_requested"] else STATUS[row["state"]]
             item = {"title": name, "detail": " · ".join(x for x in (need, insurance, provider, payment, nex) if x),
-                    "status": STATUS[row["state"]], "actions": actions, "provider": row["provider"],
+                    "status": status, "actions": actions, "provider": row["provider"],
                     "state": row["state"], "needs": need}
             requests.append(item)
             requests_by_id[row["id"]] = item
             if row["state"] == "booked" and row["slot"]:
                 appointments.append({"title": name, "detail": f'{display_slot(row["slot"])} · {provider}',
-                                     "status": "Confirmed", "actions": actions, "slot": row["slot"],
+                                     "status": status, "actions": actions, "slot": row["slot"],
                                      "provider": row["provider"], "payment": payment or nex})
 
         activity = []
         for row in phone:
             actions = []
             if row["id"]:
-                status = STATUS[row["state"]]
                 linked = requests_by_id.get(row["id"])
+                status = linked["status"] if linked else STATUS[row["state"]]
                 if linked:
                     actions = linked["actions"]
             elif row["text_pending"]:
@@ -526,7 +552,7 @@ class Handler(BaseHTTPRequestHandler):
         return {
             "month": month, "calls": calls, "booked": len(appointments),
             "review": sum(row["state"] == "review" for row in rows),
-            "attention": unhandled + sum(row["state"] in {"declined", "handoff"} for row in rows),
+            "attention": unhandled + sum(row["state"] in {"declined", "handoff"} or bool(row["reschedule_requested"]) for row in rows),
             "callActivity": activity, "requests": requests,
             "appointments": sorted(appointments, key=lambda item: item["slot"]),
         }
@@ -876,6 +902,8 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, UnicodeError):
             return self.error_page("Invalid form.", 400)
         path = urlsplit(self.path).path
+        if (manage := re.fullmatch(r"/reschedule/([a-zA-Z0-9_-]{43})", path)):
+            return self.appointment_reschedule(manage[1], data)
         if path == "/twilio/voice":
             return self.twilio_voice(data)
         if path == "/therapist-demo":
@@ -937,6 +965,8 @@ class Handler(BaseHTTPRequestHandler):
                         destination = self.open_phone_intake(db, text["call_sid"], via_text=True)
                         if destination:
                             db.execute("INSERT OR IGNORE INTO patient_sessions VALUES (?)", (self.demo,))
+                            self.patient = True
+                            self.record_confirmation_consent(db, destination.rsplit("/", 1)[1], data.get("confirm_sms") == ["yes"])
                 else:
                     match = re.fullmatch(r"/request/([a-f0-9]{32})/(insurance|choose|approve|decline|book|acknowledge)", path)
                     destination = self.change(db, match[1], match[2], data) if match else None
@@ -945,6 +975,8 @@ class Handler(BaseHTTPRequestHandler):
         if destination:
             if (booking := re.fullmatch(r"/request/([a-f0-9]{32})/book", path)):
                 self.dispatch_confirmation(booking[1])
+            elif path.startswith("/handoff/") and data.get("confirm_sms") == ["yes"]:
+                self.dispatch_confirmation(destination.rsplit("/", 1)[1])
             return self.redirect(destination)
         if path.startswith("/handoff/"):
             self.patient = True
@@ -1033,6 +1065,59 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("INSERT INTO phone_intake_links(call_sid, request_id) VALUES (?, ?)",
                        (call_sid, destination.rsplit("/", 1)[1]))
         return destination
+
+    def appointment_reschedule(self, token, data=None):
+        path = f"/reschedule/{token}"
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with database() as db:
+            if data is not None:
+                db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT requests.*, appointment_links.reschedule_requested,
+                          EXISTS(SELECT 1 FROM nexhealth_bookings WHERE request_id = requests.id) AS external
+                   FROM appointment_links JOIN requests ON requests.id = appointment_links.request_id
+                   WHERE token_hash = ? AND expires > ? AND state = 'booked' AND booked_at IS NOT NULL""",
+                (token_hash, int(time.time()))).fetchone()
+            now = datetime.now(ZoneInfo("America/New_York")).replace(tzinfo=None)
+            if not row or not row["slot"] or datetime.fromisoformat(row["slot"]) <= now:
+                return self.reply(page("Reschedule link unavailable", card(
+                    "Contact the practice", "<p>This link has expired or the appointment time has passed.</p>"),
+                    view="patient"), 404)
+            body = (f'<p>{esc(PROVIDERS[row["provider"]][0])}</p>'
+                    f'<p class="notice">Current appointment: {display_slot(row["slot"])}.</p>')
+            if row["external"]:
+                if data is not None and data.get("action") == ["request"]:
+                    db.execute("""UPDATE appointment_links SET reschedule_requested = COALESCE(reschedule_requested, ?)
+                                  WHERE request_id = ?""", (int(time.time()), row["id"]))
+                    return self.redirect(path)
+                if row["reschedule_requested"]:
+                    body += '<p role="status">The practice has your request. Your current appointment is still scheduled.</p>'
+                else:
+                    body += '<p>The practice will help you find a new time for this appointment.</p>'
+                    body += form(path, "Request a change", field("action", "request"))
+            else:
+                occupied = {booking["slot"] for booking in db.execute(
+                    "SELECT slot FROM requests WHERE session = ? AND provider = ? AND state = 'booked'",
+                    (row["session"], row["provider"]))}
+                available = [slot for slot in slots() if slot not in occupied]
+                if data is not None:
+                    selected = data.get("slot", [""])[0]
+                    if data.get("previous") == [row["slot"]] and selected in available:
+                        db.execute("UPDATE requests SET slot = ? WHERE id = ?", (selected, row["id"]))
+                        return self.redirect(path + "?updated=1")
+                    body += '<p role="status">That time is no longer available. Choose another time below.</p>'
+                elif urlsplit(self.path).query == "updated=1":
+                    body += '<p role="status">Your appointment time has been updated.</p>'
+                if available:
+                    options = "".join(
+                        f'<label class="slot-option"><input type="radio" name="slot" required value="{slot}">'
+                        f'<span>{display_slot(slot)}</span></label>' for slot in available)
+                    fields = (f'<fieldset class="slot-picker"><legend>Choose a new time · Eastern</legend>'
+                              f'<div class="slot-grid">{options}</div></fieldset>' + field("previous", row["slot"]))
+                    body += form(path, "Save new appointment time", fields)
+                else:
+                    body += '<p>No other times are available. Contact the practice to change your appointment.</p>'
+            return self.reply(page("Reschedule appointment", card("Your demo appointment", body), view="patient"))
 
     def start_therapist_demo(self):
         token = secrets.token_urlsafe(32)

@@ -5,13 +5,20 @@ import logging
 import os
 import re
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 from practice_brand import practice_name
 
 LOG = logging.getLogger(__name__)
+
+
+def public_origin():
+    url = urlsplit(os.environ.get("EMPATHRA_TWILIO_VOICE_URL", ""))
+    if url.scheme == "https" and url.hostname and not url.username and not url.password:
+        return "https://" + url.netloc
+    return None
 
 
 def settings():
@@ -25,7 +32,7 @@ def settings():
             and re.fullmatch(r"AC[0-9a-fA-F]{32}", account)
             and re.fullmatch(r"MG[0-9a-fA-F]{32}", service)
             and re.fullmatch(r"\+[1-9][0-9]{7,14}", sender)
-            and re.fullmatch(r"\+[1-9][0-9]{7,14}", recipient) and token):
+            and re.fullmatch(r"\+[1-9][0-9]{7,14}", recipient) and token and public_origin()):
         return account, service, token, sender, recipient
     return None
 
@@ -54,13 +61,13 @@ def error_code(data):
     return code if type(code) is int else None
 
 
-def send(config, *, receipt=None):
+def send(config, *, reschedule_url, receipt=None):
     account, service, token, sender, recipient = config
     body = f"{practice_name()}: Your demo appointment is confirmed."
     if receipt:
         amount = receipt["amount_cents"] / 100
         body += f' Test deposit ${amount:.2f}, receipt {receipt["receipt"]}. No money moved.'
-    body += " Reply STOP to opt out or HELP for help."
+    body += f" Reschedule: {reschedule_url} Reply STOP to opt out or HELP for help."
     message = urlencode({
         "MessagingServiceSid": service, "From": sender, "To": recipient,
         "Body": body,
