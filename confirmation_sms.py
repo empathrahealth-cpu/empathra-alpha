@@ -42,9 +42,12 @@ def settings():
 
 
 def therapist_settings():
-    if len(os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")) >= 24:
-        return message_settings(os.environ.get("EMPATHRA_THERAPIST_ALERT_NUMBER", ""))
-    return None
+    if len(os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")) < 24:
+        return None
+    recipient = os.environ.get("EMPATHRA_THERAPIST_ALERT_NUMBER", "")
+    if not recipient and os.environ.get("EMPATHRA_THERAPIST_ALERT_TO_TEST_CALLER") == "1":
+        recipient = os.environ.get("EMPATHRA_TEST_CALLER", "")
+    return message_settings(recipient)
 
 
 class NoRedirect(HTTPRedirectHandler):
