@@ -27,7 +27,7 @@ class BrandedTemplateTests(unittest.TestCase):
 
     def test_mime_attaches_both_approved_images(self):
         with tempfile.TemporaryDirectory() as directory:
-            for name in ("empathra-logo.jpg", "empathra-session-hero.jpg"):
+            for name in ("empathra-logo.png", "empathra-session-hero.jpg"):
                 (Path(directory) / name).write_bytes(b"test-image-fixture")
             msg = founding20.build_mime("Jordan", asset_dir=directory)
             html = msg.get_body(preferencelist=("html",))
