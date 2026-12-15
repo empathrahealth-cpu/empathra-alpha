@@ -1,6 +1,19 @@
-import { Shield } from 'lucide-react';
+import { Camera, Shield } from 'lucide-react';
+import { useEffect, useState } from 'react';
 
 export function MobileInsuranceScreen({ requestId, options, inactive }: { requestId: string; options: string[]; inactive: boolean }) {
+  const [image, setImage] = useState<File>();
+  const [preview, setPreview] = useState('');
+  useEffect(() => {
+    if (!image) {
+      setPreview('');
+      return;
+    }
+    const url = URL.createObjectURL(image);
+    setPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [image]);
+
   return (
     <div className="min-h-screen bg-white flex flex-col">
       {/* Header */}
@@ -45,6 +58,21 @@ export function MobileInsuranceScreen({ requestId, options, inactive }: { reques
         {inactive && <p role="status" className="rounded-xl bg-amber-50 p-4 text-sm text-amber-900">
           This sample policy returned inactive coverage. Choose another sample plan or continue with self-pay.
         </p>}
+        <section className="space-y-3 rounded-2xl border border-gray-200 p-4">
+          <h2 className="text-base font-semibold text-gray-900">Practice with a sample card</h2>
+          <p className="text-sm text-gray-600">Use a fictional insurance card only. The picture stays on this device.</p>
+          <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-blue-200 px-3 py-2 font-semibold text-blue-700 focus-within:ring-2 focus-within:ring-blue-500">
+            <Camera size={18} aria-hidden="true" />
+            Take sample card photo
+            <input className="sr-only" type="file" accept="image/*" capture="environment"
+              onChange={event => setImage(event.currentTarget.files?.[0])} />
+          </label>
+          {image && <>
+            {preview && <img src={preview} alt="Sample insurance card preview" className="max-h-48 rounded-lg object-contain" />}
+            <p role="status" className="text-sm text-gray-600">Photo selected. Choose a sample plan below to continue.</p>
+            <button type="button" onClick={() => setImage(undefined)} className="text-sm font-medium text-blue-700">Remove photo</button>
+          </>}
+        </section>
         <form method="post" action={`/request/${requestId}/insurance`} className="space-y-4 rounded-2xl border border-gray-200 p-4">
           <label htmlFor="plan" className="block text-sm font-semibold text-gray-900">Sample insurance plan or self-pay</label>
           <select id="plan" name="plan" required defaultValue="" className="w-full rounded-lg border border-gray-300 p-3 text-gray-900">
