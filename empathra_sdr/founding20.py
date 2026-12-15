@@ -36,7 +36,7 @@ def build_mime(first_name="there", personalization="", asset_dir=None):
     from email.message import EmailMessage
     from email.utils import make_msgid
     assets = Path(asset_dir) if asset_dir else ROOT / "templates"
-    logo = assets / "empathra-logo.jpg"
+    logo = assets / "empathra-logo.png"
     hero = assets / "empathra-session-hero.jpg"
     for file in (logo, hero):
         if not file.is_file():
@@ -51,6 +51,6 @@ def build_mime(first_name="there", personalization="", asset_dir=None):
     msg.set_content(plain)
     msg.add_alternative(html, subtype="html")
     html_part = msg.get_body(preferencelist=("html",))
-    html_part.add_related(logo.read_bytes(), maintype="image", subtype="jpeg", cid="<"+LOGO_CID+">", filename=logo.name, disposition="inline")
+    html_part.add_related(logo.read_bytes(), maintype="image", subtype="png", cid="<"+LOGO_CID+">", filename=logo.name, disposition="inline")
     html_part.add_related(hero.read_bytes(), maintype="image", subtype="jpeg", cid="<"+HERO_CID+">", filename=hero.name, disposition="inline")
     return msg
