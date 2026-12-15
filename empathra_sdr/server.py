@@ -10,7 +10,8 @@ import html
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, quote
+from review_queue import csrf_token, action_form, importer_form, parse_body, process_action, MAX_BODY
 
 PERSISTENCE_CHECK = 'Not tested'
 
@@ -69,8 +70,9 @@ def load_metrics():
                 """)
                 sent, replies = cur.fetchone()
                 cur.execute("""
-                  SELECT practice_name, email, county, approved, suppressed
-                  FROM prospects ORDER BY id DESC LIMIT 25
+                  SELECT practice_name, email, county, approved, suppressed,
+                         website, source_url, personalization, contact_name
+                  FROM prospects ORDER BY id DESC LIMIT 75
                 """)
                 leads = cur.fetchall()
                 return {
@@ -82,13 +84,14 @@ def load_metrics():
         return None, [], "Database not ready or schema unavailable"
 
 
-def page():
+def page(message=""):
     metrics, rows, state = load_metrics()
     state += ' · Suppression persistence: ' + PERSISTENCE_CHECK
     values = metrics or {
         "prospects": "—", "approved": "—", "suppressed": "—",
         "sent": "—", "replies": "—", "founding": "—", "demos": "—"
     }
+    alert = ('<div class="notice" role="status">' + html.escape(message) + '</div>') if message else ""
     stat_cards = "".join(
         '<div class="stat"><div class="label">' + html.escape(label) +
         '</div><strong>' + html.escape(str(values[key])) + '</strong></div>'
@@ -100,14 +103,22 @@ def page():
     )
     if rows:
         entries = "".join(
-            "<tr><td>" + html.escape(str(row[0])) + "</td><td>" +
+            "<tr><td><strong>" + html.escape(str(row[0])) + "</strong><div class='sub'>" +
+            html.escape(str(row[8])) + "</div></td><td>" +
             html.escape(str(row[1])) + "</td><td>" +
             html.escape(str(row[2])) + "</td><td>" +
+            ('<a rel="noopener noreferrer" target="_blank" href="' +
+             html.escape(str(row[6]), quote=True) + '">Verify source</a>' +
+             '<div class="sub">' + html.escape(str(row[7])) + '</div>') +
+            "</td><td>" +
             ("Suppressed" if row[4] else "Approved" if row[3] else "Awaiting review") +
+            "</td><td>" +
+            (action_form("approve", row[1], "Approve") if not row[3] and not row[4] else "") +
+            (action_form("suppress", row[1], "Suppress") if not row[4] else "") +
             "</td></tr>" for row in rows
         )
     else:
-        entries = '<tr><td colspan="4" class="empty">No verified prospects loaded. The research automation is not yet connected to this database.</td></tr>'
+        entries = '<tr><td colspan="6" class="empty">No verified prospects loaded. The research automation is not yet connected to this database.</td></tr>'
     return ("""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
@@ -123,7 +134,12 @@ h1{font-size:32px;margin:0 0 10px}p{color:#756786;line-height:1.6}.intro{margin-
 .stat .label{font-size:13px;color:#796e88}.stat strong{display:block;font-size:36px;margin-top:13px}
 .section{margin-top:24px;background:#fff;border:1px solid #e8e0f2;border-radius:20px;padding:24px;overflow:auto}
 h2{font-size:18px;margin:0 0 14px}.sub{font-size:13px;color:#6d6080}.disabled{color:#7944bd;font-weight:700}
-table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}th,td{padding:14px;border-bottom:1px solid #eee8f5}th{color:#7b6d91;background:#fbf9ff}.empty{padding:26px;color:#867795;text-align:center}
+table{width:100%;border-collapse:collapse;text-align:left;font-size:13px}
+a{color:#49389f}textarea{display:block;width:100%;font:13px/1.5 ui-monospace,monospace;padding:14px;border:1px solid #ccc1e1;border-radius:10px;margin:12px 0}
+.inline{display:grid;gap:8px;margin-bottom:10px}.confirm{display:flex;gap:5px;align-items:flex-start;line-height:1.35;font-size:12px;min-width:170px}
+button{border:0;border-radius:8px;padding:9px 12px;cursor:pointer;font-weight:700}
+.approve{background:#503c90;color:white}.danger{background:#fae8e8;color:#813c42}
+.notice{padding:16px;background:#f2eefd;border-radius:12px;margin:16px 0;overflow-wrap:anywhere}th,td{padding:14px;border-bottom:1px solid #eee8f5}th{color:#7b6d91;background:#fbf9ff}.empty{padding:26px;color:#867795;text-align:center}
 footer{margin-top:24px;font-size:12px;color:#867795}
 @media(max-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:27px}.stat strong{font-size:29px}}
 </style></head><body><main class="shell">
@@ -131,11 +147,11 @@ footer{margin-top:24px;font-size:12px;color:#867795}
 <div class="pill">sales@empathra.ai · Founding 20</div></header>
 <div class="intro"><h1>Founding 20 pipeline</h1><p>Private recruitment dashboard for independent behavioral health practices.</p>
 <div class="pill">""" + html.escape(state) + """ · <span class="disabled">Outbound sending OFF</span></div></div>
-<div class="grid">""" + stat_cards + """</div>
+<div class="grid">""" + stat_cards + """</div>""" + alert + """
 <section class="section"><h2>Recent prospects</h2>
 <p class="sub">Only verified, reviewed prospects will appear here. Never upload patient data.</p>
-<table><thead><tr><th>Practice</th><th>Public email</th><th>County</th><th>Status</th></tr></thead><tbody>""" +
-entries + """</tbody></table></section>
+<table><thead><tr><th>Practice</th><th>Public email</th><th>County</th><th>Research source</th><th>Status</th><th>Review action</th></tr></thead><tbody>""" +
+entries + """</tbody></table></section>""" + importer_form() + """
 <section class="section"><h2>Approved email creative</h2><p><a href="/preview/founding20">Preview the Founding 20 HTML email</a> (read-only; no email sent).</p></section><section class="section"><h2>Launch controls</h2>
 <p>Campaign delivery disabled. Secure mailbox verification, durable production database,
 suppression handling, approved recipients and compliant email footer must be tested before launch.</p></section>
@@ -158,6 +174,70 @@ def branded_preview():
 
 
 class Handler(BaseHTTPRequestHandler):
+    def authenticated(self):
+        secret = os.getenv("SDR_ADMIN_PASSWORD", "")
+        if not secret:
+            return False
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Basic "):
+            return False
+        try:
+            data = base64.b64decode(auth[6:], validate=True).decode("utf-8")
+            username, password = data.split(":", 1)
+            return hmac.compare_digest(username, "admin") and hmac.compare_digest(password, secret)
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            return False
+
+    def reject_auth(self):
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Empathra SDR Private Dashboard"')
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_POST(self):
+        route = urlsplit(self.path).path
+        if route not in ("/review/import", "/review/approve", "/review/suppress"):
+            self.reply(404, "text/plain; charset=utf-8", b"Not found")
+            return
+        if not os.getenv("SDR_ADMIN_PASSWORD", ""):
+            self.reply(503, "text/plain; charset=utf-8", b"Dashboard not configured")
+            return
+        if not self.authenticated():
+            self.reject_auth()
+            return
+        # A state-changing request must come from the authenticated dashboard.
+        origin = self.headers.get("Origin", "")
+        host = self.headers.get("Host", "")
+        if origin and origin not in ("https://" + host, "http://localhost:" + host.split(":")[-1]):
+            self.reply(403, "text/plain; charset=utf-8", b"Invalid request origin")
+            return
+        if self.headers.get("Content-Type", "").split(";", 1)[0].lower() != "application/x-www-form-urlencoded":
+            self.reply(415, "text/plain; charset=utf-8", b"Unsupported request format")
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "-1"))
+            if size < 0 or size > MAX_BODY:
+                raise ValueError("Request too large")
+            fields = parse_body(self.rfile.read(size))
+            message = process_action(route, fields)
+        except PermissionError:
+            self.reply(403, "text/plain; charset=utf-8", b"Review verification failed")
+            return
+        except (ValueError, RuntimeError) as exc:
+            # No email bodies or user-submitted JSON in logs or error responses.
+            self.reply(400, "text/plain; charset=utf-8",
+                       str(exc).encode("utf-8", "replace")[:500])
+            return
+        except Exception:
+            self.reply(503, "text/plain; charset=utf-8", b"Review action unavailable")
+            return
+        self.send_response(303)
+        self.send_header("Location", "/?message=" + quote(message))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         route = urlsplit(self.path).path.rstrip("/") or "/"
         if route == "/healthz":
@@ -194,7 +274,9 @@ class Handler(BaseHTTPRequestHandler):
             except (OSError, ValueError):
                 self.reply(503, "text/plain; charset=utf-8", b"Branded preview not configured")
             return
-        self.reply(200, "text/html; charset=utf-8", page().encode("utf-8"))
+        from urllib.parse import parse_qs
+        message = parse_qs(urlsplit(self.path).query).get("message", [""])[0][:200]
+        self.reply(200, "text/html; charset=utf-8", page(message).encode("utf-8"))
 
     def reply(self, status, mime, payload):
         self.send_response(status)
@@ -203,7 +285,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
