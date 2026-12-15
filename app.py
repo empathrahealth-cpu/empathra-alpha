@@ -172,6 +172,10 @@ def field(name, value):
     return f'<input type="hidden" name="{name}" value="{esc(value)}">'
 
 
+def provider_review_queue(provider):
+    return f"/provider-mobile?provider={provider}" if provider in PROVIDERS else "/provider-mobile"
+
+
 def card(title, body, eyebrow=""):
     kicker = f'<p class="eyebrow">{eyebrow}</p>' if eyebrow else ""
     return f'<section class="card">{kicker}<h2>{title}</h2>{body}</section>'
@@ -290,7 +294,8 @@ class Handler(BaseHTTPRequestHandler):
         expires = int(time.time()) + 8 * 3600
         signature = hmac.new(key.encode(), f"{self.demo}.{expires}".encode(), hashlib.sha256).hexdigest()
         self.send_response(303)
-        destination = "/provider-mobile" if data.get("destination") == ["provider-review"] else "/live-calls"
+        destination = (provider_review_queue(data.get("provider", [""])[0])
+                       if data.get("destination") == ["provider-review"] else "/live-calls")
         self.send_header("Location", destination)
         self.send_header("Set-Cookie", f"empathra_demo={self.demo}; Path=/; HttpOnly; SameSite=Strict")
         self.send_header("Set-Cookie", f"empathra_practice={expires}.{signature}; Path=/; HttpOnly; Secure; SameSite=Strict")
@@ -339,17 +344,21 @@ class Handler(BaseHTTPRequestHandler):
                            (status, sid, error_code, request_id))
 
     def dispatch_therapist_alert(self, request_id):
-        config = confirmation_sms.therapist_settings()
-        if not config:
-            return
         with database() as db:
+            row = db.execute("SELECT provider FROM requests WHERE id = ? AND state = 'review'", (request_id,)).fetchone()
+            if not row:
+                return
+            provider = row["provider"]
+            config = confirmation_sms.therapist_settings(provider)
+            if not config:
+                return
             claimed = db.execute(
                 """UPDATE therapist_alerts SET status = 'sending'
                    WHERE request_id = ? AND status = 'pending' AND EXISTS(
                        SELECT 1 FROM requests WHERE id = ? AND state = 'review')""",
                 (request_id, request_id)).rowcount
         if claimed:
-            status, sid, error_code = confirmation_sms.send_therapist_alert(config)
+            status, sid, error_code = confirmation_sms.send_therapist_alert(config, provider)
             with database() as db:
                 db.execute("UPDATE therapist_alerts SET status = ?, message_sid = ?, error_code = ? WHERE request_id = ?",
                            (status, sid, error_code, request_id))
@@ -439,8 +448,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply((ROOT / path.lstrip("/")).read_bytes(), mime="image/png")
         self.patient = self.patient_session()
         if path == "/provider-review":
+            provider = parse_qs(urlsplit(self.path).query).get("provider", [""])[0]
+            provider = provider if provider in PROVIDERS else ""
             if self.practice_access():
-                return self.redirect("/provider-mobile")
+                return self.redirect(provider_review_queue(provider))
             if len(os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")) < 24:
                 return self.reply(page("Practice access unavailable", card(
                     "Provider review", "<p>Contact the practice administrator for access.</p>"), view="patient"), 403)
@@ -448,7 +459,8 @@ class Handler(BaseHTTPRequestHandler):
                         '<input name="access_key" type="password" required autocomplete="current-password"></label></p>')
             return self.reply(page("Open the practice review queue", card(
                 "Provider sign-in", form("/practice-access", "Open review queue",
-                                         password + field("destination", "provider-review"))), view="patient"))
+                                         password + field("destination", "provider-review") +
+                                         field("provider", provider))), view="patient"))
         if (self.patient and not re.fullmatch(r"/request/[a-f0-9]{32}", path)
                 and not (path in PRACTICE_VIEWS and self.practice_access())):
             return self.error_page("Open the link from your text to continue.", 403)
@@ -1271,9 +1283,11 @@ class Handler(BaseHTTPRequestHandler):
                 if outcome == "inactive" or (outcome != "self-pay" and PROVIDERS[provider][3] != plan):
                     return None
                 next_state = "review" if outcome in {"needs review", "unavailable"} else "ready"
+                if self.patient and confirmation_sms.therapist_settings(provider, assigned_only=True):
+                    next_state = "review"
             db.execute("UPDATE requests SET provider = ?, state = ? WHERE id = ?",
                        (provider, next_state, request_id))
-            if phone and self.patient and next_state == "review" and confirmation_sms.therapist_settings():
+            if phone and self.patient and next_state == "review" and confirmation_sms.therapist_settings(provider):
                 db.execute("INSERT OR IGNORE INTO therapist_alerts(request_id, status) VALUES (?, 'pending')",
                            (request_id,))
             return destination

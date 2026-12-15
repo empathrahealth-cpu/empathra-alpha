@@ -41,8 +41,14 @@ def settings():
     return None
 
 
-def therapist_settings():
+def therapist_settings(provider=None, *, assigned_only=False):
     if len(os.environ.get("EMPATHRA_PRACTICE_ACCESS_KEY", "")) < 24:
+        return None
+    if provider:
+        assigned = os.environ.get(f"EMPATHRA_THERAPIST_ALERT_{provider.upper()}_NUMBER", "")
+        if assigned or assigned_only:
+            return message_settings(assigned)
+    if assigned_only:
         return None
     recipient = os.environ.get("EMPATHRA_THERAPIST_ALERT_NUMBER", "")
     if not recipient and os.environ.get("EMPATHRA_THERAPIST_ALERT_TO_TEST_CALLER") == "1":
@@ -83,10 +89,11 @@ def send(config, *, reschedule_url, receipt=None):
     return send_message(config, body)
 
 
-def send_therapist_alert(config):
+def send_therapist_alert(config, provider):
+    link = f"{public_origin()}/provider-review?{urlencode({'provider': provider})}"
     return send_message(config, (
         f"{practice_name()}: A new appointment request needs your review. "
-        f"Review and approve: {public_origin()}/provider-review Reply STOP to opt out or HELP for help."
+        f"Review and approve: {link} Reply STOP to opt out or HELP for help."
     ))
 
 
