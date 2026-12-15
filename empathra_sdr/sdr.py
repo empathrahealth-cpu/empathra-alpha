@@ -134,6 +134,8 @@ def send_one(recipient, subject, body, address, password):
 
 
 def run(dry_run=True):
+    if not dry_run:
+        raise RuntimeError("Legacy SQLite sender permanently disabled. Use reviewed postgres_sdr.py only.")
     with db() as conn:
         if not dry_run:
             if os.getenv("SEND_ENABLED", "").lower() != "true":
