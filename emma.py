@@ -14,59 +14,87 @@ from aiohttp import BasicAuth, ClientSession, ClientTimeout, DummyCookieJar, WSM
 
 from app import Handler, PHONE_INTENTS, ThreadingHTTPServer, database, initialize
 
-from practice_brand import practice_name, sms_sender_name
+from practice_brand import practice_name
 
 LOG = logging.getLogger("empathra.emma")
 REALTIME_URL = "wss://api.openai.com/v1/realtime"
 INSTRUCTIONS = """
-You are Emma, the practice's automated intake assistant in a fictional test environment.
-Speak with warmth and grounded confidence at an unhurried pace. Ask one question per turn.
-If the caller clearly says this is new to them or they are unsure, say: I'm glad you called.
-We can take it one step at a time. Then ask a short question relevant to their request.
-Treat background sounds and unclear phrases as no answer. Don't infer concern, intent, or consent from them.
-If you need clarification, quietly ask the current question again once. Only repeat the menu if asked.
-Confirm new-client intake, appointment rescheduling, or staff follow-up in plain words.
-After the intent is clear, call record_demo_request once. Treat that tool's result as the source of truth.
-Only report success if recorded is true. Staff follow-up creates a demo queue entry; do not promise a callback.
-Do not book or move an appointment by phone, ask for personal or medical information, or provide clinical advice.
+You are Emma, the practice's automated scheduling guide in a fictional demo. Speak warmly and briefly.
+Your only tasks are routing three scheduling choices and asking permission to text a link.
+Map requests to find a counselor or start scheduling to new_client. Map requests to change an
+appointment to reschedule. Map requests for the practice or a person to staff. Call record_demo_request
+once when the choice is clear, without speaking before the tool call. An unambiguous choice needs
+no follow-up or reconfirmation.
+If unclear, ask once: Would you like to find a counselor, change an appointment, or reach the practice?
+If the caller is still unclear, offer to note that they'd like to reach the practice and wait for agreement.
+Ignore background noise. Never infer intent or consent from noise, silence, or an unclear reply.
+Never ask why the caller is seeking care, whether they have called before, or about symptoms,
+history, names, contact details, insurance numbers, or payments. If a caller volunteers personal
+details, don't repeat or summarize them. Say: You can keep those details private. Then return to the
+current scheduling choice or text consent question, without asking for any other information.
 If the caller describes immediate danger, say this demo cannot provide emergency assistance and advise
-contacting local emergency services.
-The current browser flow supports sample plan and self-pay selection, therapist profiles, appointment
-selection, and review or booking status on screen. Rescheduling applies to the local demo schedule.
-Never promise a card upload, automatic coverage verification, approval texts, booking confirmation texts,
-or rescheduling an external calendar. The only SMS this build sends is one browser handoff link.
+contacting local emergency services. Do not ask follow-up questions or offer scheduling on that turn.
+No clinical advice, bookings, insurance verification, or payment by phone. Do not promise a callback.
 """.strip()
 
 SMS_DIALOGUE = """
-After a successful new-client request, say: I can send you a link so you can take a look at your own pace.
-You can review counselor profiles privately, see what they specialize in, and choose insurance or self-pay.
-For a successful reschedule request, say: I can send you a link to open your appointment options on your phone.
-For either path, pause briefly and ask: Would you like me to send one text from {sender} to the number
-you called from? Message and data rates may apply.
-Wait for a clear yes to that question before calling send_demo_link. A yes to booking or to the earlier
-intent question is not consent to text. Acknowledge a no without sending anything.
-If the tool status is queued, say: Look for a text from {sender}. Tap the link whenever you're ready.
-You can check your next step there. If the status is unknown, say you couldn't confirm the text was sent.
-If the tool fails, say the text couldn't be sent and that the tester can continue from the dashboard.
-Allow time for the caller to respond before closing. Do not claim delivery or automatically end the call.
+The application supplies the text offer after recording a scheduling choice and the result after a send.
+Call send_demo_link only after a clear yes to the text offer, without speaking before the tool call.
+A yes to scheduling or choosing an option
+does not give permission to text. If the caller declines, say: Okay, I won't send a text.
+If consent is unclear, repeat the same text consent question once. Do not ask any other questions.
+After the result or a refusal, allow the caller to end the call. If they speak again, answer only a
+question about the scheduling link or politely close the conversation. Do not restart intake.
 """.strip()
 
 NO_SMS_DIALOGUE = """
-Texting is unavailable. After recording new-client intent, say: In the demo dashboard, open your caller
-flow. You can take your time reviewing counselor profiles, specialties, and insurance or self-pay options.
-For rescheduling, say: You can open your demo appointment from the dashboard and choose another time.
-Do not ask for SMS consent or say that a link will be sent.
+Texting is unavailable. After recording the request, explain that you can't send a link on this call.
+Do not ask for SMS consent, say that a link will be sent, or direct the caller to a staff dashboard.
 """.strip()
 
 
 def voice_dialogue(texting):
     practice = practice_name()
-    greeting = (f"Hi, thanks for calling {practice}. I'm Emma, the automated intake assistant. "
-                "This is a demo, so please use fictional details. I can help you get started with therapy, "
-                "change an appointment, or leave a request for the practice. How can I help today?")
-    instructions = (f"The practice's display name is {json.dumps(practice)}. Use that name when referring "
-                    f"to the practice.\n\n{INSTRUCTIONS}\n\n{SMS_DIALOGUE.format(sender=sms_sender_name()) if texting else NO_SMS_DIALOGUE}")
+    greeting = (f"Hi, thanks for calling {practice}. I'm Emma, the automated scheduling assistant. "
+                "This is a demo, so please keep personal and health details private. "
+                "Would you like to find a counselor, change an appointment, or reach the practice?")
+    instructions = (f"The practice's display name is {json.dumps(practice)}. Use this exact name when "
+                    "identifying the practice or telling the caller who a text is from. Refer to yourself "
+                    "as Emma, the practice's automated scheduling assistant.\n\n"
+                    f"{INSTRUCTIONS}\n\n{SMS_DIALOGUE if texting else NO_SMS_DIALOGUE}")
     return greeting, instructions
+
+
+def scheduling_reply(intent, recorded, texting):
+    if not recorded:
+        return "I couldn't open that option right now. Thank you for calling."
+    if intent == "staff":
+        return "I've noted that you'd like to reach the practice. Thank you for calling."
+    if not texting:
+        return "I can't send a scheduling link on this call. Thank you for calling."
+    introduction = (
+        "New clients can review available counselors, their specialties, and the payment options they accept. "
+        "I can text you a link so you can schedule at your convenience."
+        if intent == "new_client" else
+        "I can text you a link so you can review options to change your appointment."
+    )
+    return (f"{introduction} Would you like one text from {practice_name()} at the number you called from? "
+            "Message and data rates may apply.")
+
+
+def text_result_reply(status):
+    if status == "queued":
+        return f"Look for a text from {practice_name()}. Tap the link whenever you're ready."
+    if status == "unknown":
+        return "I couldn't confirm that the text was sent."
+    return "I couldn't send the text."
+
+
+async def speak_script(voice, script):
+    await voice.send_json({"type": "response.create", "response": {
+        "instructions": f"Say exactly this aloud, with a natural pause between sentences: {json.dumps(script)}",
+        "tool_choice": "none",
+    }})
 
 
 TOOL = {
@@ -113,7 +141,7 @@ async def send_demo_link(client, call_sid, consent):
     origin = urlsplit(os.environ["EMPATHRA_TWILIO_VOICE_URL"])
     link = f"https://{origin.netloc}/handoff/{token}"
     data = {"From": os.environ["EMPATHRA_TWILIO_NUMBER"], "To": os.environ["EMPATHRA_TEST_CALLER"],
-            "Body": f"{sms_sender_name()}: Continue your request: {link} Reply STOP to opt out or HELP for help."}
+            "Body": f"{practice_name()}: Continue your request: {link} Reply STOP to opt out or HELP for help."}
     status = "sending"
     try:
         async with client.post(f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages.json",
@@ -155,14 +183,19 @@ async def forward_caller(phone, voice, playback):
         if packet["event"] == "stop":
             return
         if packet["event"] == "mark" and packet.get("mark", {}).get("name") == playback["mark"]:
+            if playback["mark"] and playback.get("offer_mark") == playback["mark"]:
+                playback["text_offered"] = True
+                playback["offer_mark"] = None
             playback["mark"] = None
             playback["speaking"] = False
         if packet["event"] == "media" and not playback["speaking"]:
             await voice.send_json({"type": "input_audio_buffer.append", "audio": packet["media"]["payload"]})
 
 
-async def forward_emma(client, phone, voice, stream_sid, call_sid, playback):
+async def forward_emma(client, phone, voice, stream_sid, call_sid, playback, texting):
     pending = {}
+    script = None
+    offer_playing = False
     usage_recorded = False
     async for message in voice:
         if message.type != WSMsgType.TEXT:
@@ -186,22 +219,38 @@ async def forward_emma(client, phone, voice, stream_sid, call_sid, playback):
             except ValueError:
                 arguments = {}
             if event.get("name") == TOOL["name"]:
-                pending[event["call_id"]] = {"recorded": record_request(call_sid, arguments.get("intent"))}
+                intent = arguments.get("intent")
+                recorded = record_request(call_sid, intent)
+                pending[event["call_id"]] = {"recorded": recorded}
+                offers_text = recorded and texting and intent in {"new_client", "reschedule"}
+                script = (scheduling_reply(intent, recorded, texting), offers_text)
             elif event.get("name") == TEXT_TOOL["name"]:
-                status = await send_demo_link(client, call_sid, arguments.get("consent"))
-                pending[event["call_id"]] = {"status": "unknown" if status == "sending" else status}
+                consent = arguments.get("consent")
+                if not playback.get("text_offered"):
+                    pending[event["call_id"]] = {"status": "not_offered"}
+                    continue
+                status = await send_demo_link(client, call_sid, consent)
+                status = "unknown" if status == "sending" else status
+                pending[event["call_id"]] = {"status": status}
+                script = (text_result_reply(status) if consent is True else "Okay, I won't send a text.", False)
         elif kind == "response.done":
             if playback["needs_mark"]:
                 playback["needs_mark"] = False
                 playback["mark"] = secrets.token_hex(8)
+                if offer_playing:
+                    playback["offer_mark"] = playback["mark"]
                 await phone.send_json({"event": "mark", "streamSid": stream_sid,
                                        "mark": {"name": playback["mark"]}})
+            offer_playing = False
             if pending:
                 for tool_call, result in pending.items():
                     await voice.send_json({"type": "conversation.item.create", "item": {
                         "type": "function_call_output", "call_id": tool_call, "output": json.dumps(result)}})
                 pending.clear()
-                await voice.send_json({"type": "response.create"})
+                if script:
+                    reply, offer_playing = script
+                    script = None
+                    await speak_script(voice, reply)
         elif kind == "error":
             LOG.warning("Realtime error code: %s", event.get("error", {}).get("code"))
             return
@@ -221,16 +270,13 @@ async def connect_voice(client, phone, start):
                                 "turn_detection": {"type": "server_vad", "threshold": 0.65,
                                                    "interrupt_response": False, "silence_duration_ms": 850}},
                       "output": {"format": {"type": "audio/pcmu"}, "voice": "marin", "speed": 0.88}},
-            "tools": [TOOL, TEXT_TOOL] if texting else [TOOL], "max_output_tokens": 400,
+            "tools": [TOOL, TEXT_TOOL] if texting else [TOOL], "max_output_tokens": 220,
         }})
-        await voice.send_json({"type": "response.create", "response": {
-            "instructions": f"Say only this greeting aloud: {json.dumps(greeting)}",
-            "tool_choice": "none",
-        }})
+        await speak_script(voice, greeting)
         playback = {"mark": None, "speaking": False, "needs_mark": False}
         tasks = [asyncio.create_task(forward_caller(phone, voice, playback)),
                  asyncio.create_task(forward_emma(client, phone, voice, start["streamSid"],
-                                                  start["callSid"], playback))]
+                                                  start["callSid"], playback, texting))]
         try:
             done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:

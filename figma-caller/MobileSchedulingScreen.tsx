@@ -1,23 +1,18 @@
+import { PracticeBrand } from './PracticeBrand';
 import { Shield, ChevronRight, Video, MapPin } from 'lucide-react';
 const mariaRiveraImg = '/assets/maria.png';
 const jamesChenImg = '/assets/james.png';
 const sarahWilliamsImg = '/assets/sarah.png';
 
-export function MobileSchedulingScreen({ requestId, allowed, coverageNote }: { requestId: string; allowed: string[]; coverageNote: string }) {
+export function MobileSchedulingScreen({ requestId, allowed, coverageNote, practice }: { requestId: string; allowed: string[]; coverageNote: string; practice: string }) {
   return (
     <div className="min-h-screen bg-gray-50">
 
       {/* Header */}
       <div className="bg-white border-b border-gray-100 px-6 py-4 sticky top-0 z-10">
-        <div className="flex items-center gap-3 mb-1">
-          <div className="w-10 h-10 bg-gradient-to-br from-[#1B3FBF] to-[#4A6FFF] rounded-full flex items-center justify-center">
-            <span className="text-white text-sm font-semibold">E</span>
-          </div>
-          <div>
-            <p className="text-sm font-semibold text-gray-900">Find Your Therapist</p>
-            <p className="text-xs text-gray-500">{allowed.length} demo {allowed.length === 1 ? "provider" : "providers"}</p>
-          </div>
-        </div>
+        <PracticeBrand name={practice} />
+        <h1 className="mt-4 text-lg font-semibold text-gray-900">Find Your Therapist</h1>
+        <p className="text-xs text-gray-500">{allowed.length} demo {allowed.length === 1 ? "provider" : "providers"}</p>
       </div>
 
       {/* Insurance Banner */}
@@ -177,7 +172,7 @@ export function MobileSchedulingScreen({ requestId, allowed, coverageNote }: { r
       </div>
 
       <footer className="px-5 pb-6 text-center text-xs text-gray-500">
-        Empathra alpha · Willow Creek Therapy is a fictional practice.
+        Fictional practice demo
       </footer>
     </div>
   );

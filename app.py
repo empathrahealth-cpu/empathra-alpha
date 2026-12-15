@@ -218,8 +218,16 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Referrer-Policy", "no-referrer")
+        script_policy = "'self'"
+        worker_policy = ""
+        if getattr(self, "card_scan_page", False):
+            worker_policy = "; worker-src 'self'"
+        if getattr(self, "card_scan_worker", False):
+            script_policy += " 'wasm-unsafe-eval'"
+            worker_policy = "; connect-src 'self'"
         self.send_header("Content-Security-Policy",
-                         "default-src 'none'; img-src 'self' blob:; script-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'")
+                         f"default-src 'none'; img-src 'self' blob:; script-src {script_policy}; "
+                         f"style-src 'self'; form-action 'self'; frame-ancestors 'none'{worker_policy}")
         self.send_header("Set-Cookie", f"empathra_demo={self.demo}; Path=/; HttpOnly; SameSite=Strict")
         self.end_headers()
         self.wfile.write(body.encode() if isinstance(body, str) else body)
@@ -241,14 +249,17 @@ class Handler(BaseHTTPRequestHandler):
             return db.execute("SELECT 1 FROM patient_sessions WHERE session = ?", (self.demo,)).fetchone() is not None
 
     def confirmation_checkbox(self):
-        if getattr(self, "patient", False) and confirmation_sms.settings():
-            return ('<p><label><input type="checkbox" name="confirm_sms" value="yes"> '
-                    'Text me one appointment confirmation at the number I called from. '
-                    'Message and data rates may apply. Reply STOP to opt out or HELP for help.</label></p>')
-        return ""
+        if not getattr(self, "patient", False):
+            return ""
+        if not confirmation_sms.settings():
+            return '<p>Text confirmation is unavailable. Your confirmation will appear here after booking.</p>'
+        return ('<p><label><input type="checkbox" name="confirm_sms" value="yes"> '
+                f'Text me a confirmation from {esc(practice_name())} at the number I called from, '
+                'including my test receipt if I pay a deposit. Message and data rates may apply. '
+                'Reply STOP to opt out or HELP for help.</label></p>')
 
     def record_confirmation_consent(self, db, request_id, agreed):
-        if agreed and self.confirmation_checkbox():
+        if agreed and getattr(self, "patient", False) and confirmation_sms.settings():
             db.execute("INSERT OR IGNORE INTO booking_texts VALUES (?, 'pending')", (request_id,))
 
     def dispatch_confirmation(self, request_id):
@@ -261,19 +272,43 @@ class Handler(BaseHTTPRequestHandler):
                    AND EXISTS(SELECT 1 FROM requests WHERE id = ? AND state = 'booked')""",
                 (request_id, request_id)).rowcount
         if claimed:
-            status = confirmation_sms.send(config)
+            with database() as db:
+                receipt = db.execute("SELECT receipt, amount_cents FROM demo_payments WHERE request_id = ?",
+                                     (request_id,)).fetchone()
+            status = confirmation_sms.send(config, receipt=receipt)
             with database() as db:
                 db.execute("UPDATE booking_texts SET status = ? WHERE request_id = ?", (status, request_id))
 
     def confirmation_status(self, db, request_id):
         row = db.execute("SELECT status FROM booking_texts WHERE request_id = ?", (request_id,)).fetchone()
-        messages = {"queued": "Confirmation text queued.", "failed": "The text could not be sent.",
-                    "unknown": "We could not verify that the text was sent."}
-        return f'<p>{messages[row["status"]]}</p>' if row and row["status"] in messages else ""
+        if row:
+            messages = {
+                "queued": "Confirmation text queued for delivery.",
+                "failed": "The confirmation text could not be sent.",
+                "unknown": "We could not verify that the confirmation text was sent.",
+                "pending": "The confirmation text is pending.",
+                "sending": "Confirmation text is being sent.",
+            }
+            return f'<p role="status">{messages[row["status"]]}</p>' if row["status"] in messages else ""
+        if getattr(self, "patient", False):
+            reason = "No confirmation text was requested." if confirmation_sms.settings() else "Text confirmation is unavailable."
+            return f'<p role="status">{reason}</p>'
+        return ""
 
     def do_GET(self):
         self.demo = self.session()
         path = urlsplit(self.path).path
+        ocr_assets = {
+            "/figma-caller/ocr/worker.min.js": "text/javascript",
+            "/figma-caller/ocr/tesseract-core-lstm.wasm.js": "text/javascript",
+            "/figma-caller/ocr/eng.traineddata.gz": "application/octet-stream",
+        }
+        if path in ocr_assets:
+            asset = FIGMA_CALLER / "ocr" / path.rsplit("/", 1)[1]
+            if asset.is_file():
+                self.card_scan_worker = asset.name == "worker.min.js"
+                return self.reply(asset.read_bytes(), mime=ocr_assets[path])
+            return self.error_page("This asset could not be found.", 404)
         if re.fullmatch(r"/figma-caller/assets/[a-zA-Z0-9_.-]+\.(js|css)", path):
             asset = FIGMA_CALLER / "assets" / path.rsplit("/", 1)[1]
             if asset.is_file():
@@ -545,7 +580,7 @@ class Handler(BaseHTTPRequestHandler):
                 notes = {
                     "active": f"{plan} returned active in the demo check. Coverage and costs can vary.",
                     "needs review": f"{plan} needs practice review before booking.",
-                    "unavailable": "Stedi sandbox could not verify coverage. Practice review is required before booking.",
+                    "unavailable": "The demo coverage check was unavailable. Practice review is required before booking.",
                     "self-pay": f"Demo self-pay visit {money(DEMO_VISIT_CENTS)} · {money(DEMO_DEPOSIT_CENTS)} test deposit at booking.",
                 }
                 model = {
@@ -554,11 +589,13 @@ class Handler(BaseHTTPRequestHandler):
                     "allowed": [key for key, provider in PROVIDERS.items()
                                 if outcome == "self-pay" or provider[3] == plan],
                     "practice": practice_name(),
-                    "note": ("Stedi sandbox · " if stedi and outcome != "unavailable" else "") + notes.get(outcome, ""),
+                    "note": notes.get(outcome, ""),
                 }
+                self.card_scan_page = model["choose"]
                 return ((FIGMA_CALLER / "index.html").read_text()
                         .replace("EMPATHRA_REQUEST_ID", row["id"])
-                        .replace("EMPATHRA_COVERAGE_DATA", esc(json.dumps(model))))
+                        .replace("EMPATHRA_COVERAGE_DATA", esc(json.dumps(model)))
+                        .replace("EMPATHRA_PRACTICE_TITLE", esc(practice_name())))
             providers = []
             for key, (provider, specialties, payment, plan) in PROVIDERS.items():
                 available = plan == insurance
@@ -622,7 +659,7 @@ class Handler(BaseHTTPRequestHandler):
                 body += (f'<form method="post" action="{path}/book">'
                          f'<fieldset class="slot-picker"><legend>Available appointments · Eastern time</legend>'
                          f'{"".join(choices)}</fieldset>{field("previous", row["slot"] or "")}'
-                         f'{self.confirmation_checkbox() if state == "ready" and not self_pay(db, row["id"]) else ""}'
+                         f'{self.confirmation_checkbox() if rescheduling or not self_pay(db, row["id"]) else ""}'
                          f'<button>{label}</button></form>')
             else:
                 body += "<p>No demo appointments are available.</p>"
@@ -646,20 +683,20 @@ class Handler(BaseHTTPRequestHandler):
         path = f'/request/{row["id"]}'
         if remote:
             if remote["verified"]:
-                message = (f'<p>Confirmed in NexHealth sandbox · Appointment #{remote["appointment_id"]}</p>'
+                message = (f'<p>Demo appointment #{remote["appointment_id"]}</p>'
                            f'<p>{display_slot(row["slot"])}</p>')
                 with database() as db:
                     message += self.confirmation_status(db, row["id"])
                 return page("Appointment confirmed", card("Maria Rivera, LCSW", message), view="patient")
             message = "<p>A prior booking attempt needs verification before you book again.</p>"
             if remote["appointment_id"]:
-                message += form(path + "/nex-verify", "Check NexHealth booking")
-            return page("Booking needs verification", card("NexHealth sandbox", message), view="patient", step=2)
+                message += form(path + "/nex-verify", "Check booking")
+            return page("Booking needs verification", card("Appointment status", message), view="patient", step=2)
         try:
             available = Sandbox().openings()
         except (CheckError, KeyError, TypeError, ValueError):
             available = {}
-            message = "<p>Could not read NexHealth availability. Refresh to try again.</p>"
+            message = "<p>Could not load appointment times. Refresh to try again.</p>"
         else:
             message = "<p>No 30-minute openings were returned for the next seven days.</p>"
         if available:
@@ -669,9 +706,9 @@ class Handler(BaseHTTPRequestHandler):
                 for slot in list(available)[:12])
             message = (f'<form method="post" action="{path}/nex-book"><fieldset class="slot-picker">'
                        f'<legend>Available times · Eastern</legend><div class="slot-grid">{options}</div>'
-                       f'</fieldset>{self.confirmation_checkbox()}<button>Book sandbox appointment</button></form>')
-        return page("NexHealth availability", card("Maria Rivera, LCSW", message),
-                    "Fictional appointment in the NexHealth sandbox.", view="patient", step=2)
+                       f'</fieldset>{self.confirmation_checkbox()}<button>Confirm appointment</button></form>')
+        return page("Choose an appointment", card("Maria Rivera, LCSW", message),
+                    "Demo appointments are shown in Eastern time.", view="patient", step=2)
 
     def nex_book(self, request_id, selected, verify_only, consent):
         path = f"/request/{request_id}"
@@ -684,9 +721,9 @@ class Handler(BaseHTTPRequestHandler):
             if remote and (remote["verified"] or not verify_only):
                 return self.redirect(path)
             if verify_only and (not remote or not remote["appointment_id"]):
-                return self.error_page("No NexHealth appointment ID is available to verify.", 409)
+                return self.error_page("No appointment ID is available to verify.", 409)
             if not remote and (row["state"] != "ready" or not self.nex_eligible(db, row)):
-                return self.error_page("This request is not eligible for the sandbox.", 409)
+                return self.error_page("Online booking is unavailable for this request.", 409)
         try:
             sandbox = Sandbox()
             if remote:
@@ -721,7 +758,7 @@ class Handler(BaseHTTPRequestHandler):
                     db.execute("UPDATE nexhealth_bookings SET verified = 1 WHERE request_id = ?", (request_id,))
                 self.dispatch_confirmation(request_id)
         except (CheckError, ValueError, TypeError, KeyError, sqlite3.IntegrityError):
-            return self.error_page("NexHealth booking could not be confirmed. Open the request to check its status before retrying.", 502)
+            return self.error_page("The booking could not be confirmed. Open the request to check its status before retrying.", 502)
         return self.redirect(path)
 
     def checkout(self, row, slot, declined):
@@ -797,6 +834,9 @@ class Handler(BaseHTTPRequestHandler):
             if (booking := re.fullmatch(r"/request/([a-f0-9]{32})/book", path)):
                 self.dispatch_confirmation(booking[1])
             return self.redirect(destination)
+        if path.startswith("/handoff/"):
+            self.patient = True
+            return self.error_page("This link has expired or was opened in another browser. Use the original browser or call the practice.", 409)
         self.error_page("That action is unavailable. Refresh the request and try again.", 409)
 
     def stedi_insurance(self, request_id):
@@ -850,12 +890,12 @@ class Handler(BaseHTTPRequestHandler):
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 f'<Response><Connect><Stream url="{esc(stream_url)}">'
                 f'<Parameter name="grant" value="{esc(grant)}"/></Stream></Connect>'
-                '<Say>Thank you for testing Empathra.</Say><Hangup/></Response>',
+                f'<Say>Thank you for calling {esc(practice_name())}.</Say><Hangup/></Response>',
                 mime="text/xml; charset=utf-8",
             )
         return self.reply(
             '<?xml version="1.0" encoding="UTF-8"?>'
-            '<Response><Say>You have reached the Empathra alpha test line. '
+            f'<Response><Say>You have reached the {esc(practice_name())} demo line. '
             'Your inbound call connected successfully. Thank you for testing.</Say>'
             '<Hangup/></Response>',
             mime="text/xml; charset=utf-8",
@@ -975,8 +1015,7 @@ class Handler(BaseHTTPRequestHandler):
                     return f"{destination}?checkout={slot}{suffix}"
                 db.execute("INSERT INTO demo_payments (request_id, receipt, amount_cents) VALUES (?, ?, ?)",
                            (request_id, "DEMO-" + secrets.token_hex(5).upper(), DEMO_DEPOSIT_CENTS))
-            if state == "ready":
-                self.record_confirmation_consent(db, request_id, data.get("confirm_sms") == ["yes"])
+            self.record_confirmation_consent(db, request_id, data.get("confirm_sms") == ["yes"])
             db.execute("UPDATE requests SET slot = ?, state = 'booked', booked_at = CURRENT_TIMESTAMP WHERE id = ?",
                        (slot, request_id))
             return destination
