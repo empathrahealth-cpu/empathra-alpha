@@ -15,6 +15,7 @@ import sqlite3
 import ssl
 from email.message import EmailMessage
 from email.utils import parseaddr, make_msgid
+from signature import text_signature
 
 BASE = os.path.dirname(__file__)
 DB_PATH = os.getenv("SDR_DB_PATH", os.path.join(BASE, "sdr.sqlite3"))
@@ -87,8 +88,7 @@ def mail_content(prospect, postal_address):
             "We're inviting 20 practices to help shape our early product, with free alpha participation and direct input into the roadmap.\n\n"
             "Emma is designed to simplify intake and scheduling while letting clinicians manage appointment approvals. "
             "The demo is at https://empathra.ai. Would you be open to a brief conversation?\n\n"
-            "Anthony Clark\nFounder, Empathra\n"
-            f"{postal_address}\n\n"
+            text_signature() + "\n"
             "To opt out of Empathra outreach, reply STOP or unsubscribe.\n")
     return subject, body
 
@@ -129,7 +129,7 @@ def send_one(recipient, subject, body, address, password):
     message.set_content(body)
     with smtplib.SMTP_SSL(os.getenv("SMTP_HOST", "mail.privateemail.com"),
                           int(os.getenv("SMTP_PORT", "465")), context=ssl.create_default_context()) as smtp:
-        smtp.login(SENDER, password)
+        smtp.login(os.getenv("SMTP_AUTH_USER", SENDER), password)
         smtp.send_message(message)
 
 
