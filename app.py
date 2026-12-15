@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 import confirmation_sms
+from practice_brand import practice_name
 from nexhealth import CheckError, Sandbox
 from stedi_sandbox import check_aetna
 
@@ -158,7 +159,11 @@ def card(title, body, eyebrow=""):
 def page(title, body, intro="", *, view="calls", step=None):
     description = f'<p class="lede">{intro}</p>' if intro else ""
     logo = '<a class="brand" href="/"><img src="/assets/empathra-logo.png" alt="Empathra"></a>'
-    shell = '<header class="patient-header"><span class="brand"><img src="/assets/empathra-logo.png" alt="Empathra"></span></header>'
+    identity = esc(practice_name())
+    mark = esc(practice_name()[:1].upper())
+    shell = (f'<header class="patient-header"><div class="practice-lockup">'
+             f'<span class="practice-mark" aria-hidden="true">{mark}</span>'
+             f'<strong>{identity}</strong></div></header>')
     progress = ""
     if view == "patient" and step is not None:
         stages = ("Counselor", "Practice review", "Appointment")
@@ -186,12 +191,12 @@ def page(title, body, intro="", *, view="calls", step=None):
 </header>"""
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title} | Empathra Alpha</title><link rel="stylesheet" href="/style.css">
-<link rel="icon" href="/assets/empathra-mark.png"></head>
+<title>{title} | {identity if view == 'patient' else 'Empathra Alpha'}</title><link rel="stylesheet" href="/style.css">
+{'<link rel="icon" href="/assets/empathra-mark.png">' if view != "patient" else ""}</head>
 <body class="{view}">
 {shell}
 <main>{progress}<h1>{title}</h1>{description}{body}</main>
-<footer>Empathra alpha · Fictional practice · Simulated calls and texts</footer>
+<footer>{"Fictional practice demo" if view == "patient" else "Empathra alpha · Fictional practice"}</footer>
 </body></html>"""
 
 
@@ -277,8 +282,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.error_page("This asset could not be found.", 404)
         handoff = re.fullmatch(r"/handoff/([a-zA-Z0-9_-]{43})", path)
         if handoff:
-            return self.reply(page("Continue with Empathra",
-                                   card("Willow Creek Therapy", form(path, "Open my request")),
+            return self.reply(page("Continue your request",
+                                   card(esc(practice_name()), form(path, "Open my request")),
                                    "Fictional demo. Use sample information only.", view="patient"))
         if path == "/style.css":
             return self.reply((ROOT / "style.css").read_text(), mime="text/css")
@@ -548,6 +553,7 @@ class Handler(BaseHTTPRequestHandler):
                     "inactive": outcome == "inactive", "options": list(DEMO_COVERAGE),
                     "allowed": [key for key, provider in PROVIDERS.items()
                                 if outcome == "self-pay" or provider[3] == plan],
+                    "practice": practice_name(),
                     "note": ("Stedi sandbox · " if stedi and outcome != "unavailable" else "") + notes.get(outcome, ""),
                 }
                 return ((FIGMA_CALLER / "index.html").read_text()
@@ -574,6 +580,18 @@ class Handler(BaseHTTPRequestHandler):
             if remote or (state == "ready" and self.nex_eligible(db, row)):
                 return self.nex_page(row, remote)
             provider = PROVIDERS[row["provider"]][0]
+            rescheduling = row["scenario"] == "existing" and row["booked_at"] is None
+            if state == "booked" and not rescheduling:
+                details = (f'<p>{esc(provider)}</p>'
+                           f'<p class="notice">Your demo appointment is confirmed for {display_slot(row["slot"])}.</p>'
+                           f'{self.confirmation_status(db, row["id"])}')
+                payment = db.execute("SELECT receipt, amount_cents FROM demo_payments WHERE request_id = ?",
+                                     (row["id"],)).fetchone()
+                if payment:
+                    details += (f'<p>Test deposit recorded: <strong>{money(payment["amount_cents"])}</strong> '
+                                f'· Receipt {esc(payment["receipt"])}. No money moved.</p>')
+                return page("Appointment confirmed", card(esc(name), details), view="patient")
+
             occupied = {record["slot"] for record in db.execute(
                 "SELECT slot FROM requests WHERE session = ? AND provider = ? AND state = 'booked'",
                 (self.demo, row["provider"]))}
@@ -586,16 +604,8 @@ class Handler(BaseHTTPRequestHandler):
                                   for slot in times)
                 choices.append(f'<div class="slot-day"><h3>{label}</h3><div class="slot-grid">{options}</div></div>')
             body = f"<p>{provider}</p>"
-            if state == "booked":
-                body += (f'<p class="notice">Your demo appointment is confirmed for '
-                         f'{display_slot(row["slot"])}.</p>')
-                body += self.confirmation_status(db, row["id"])
-            if state == "booked":
-                payment = db.execute("SELECT receipt, amount_cents FROM demo_payments WHERE request_id = ?",
-                                     (row["id"],)).fetchone()
-                if payment:
-                    body += (f'<p>Test deposit recorded: <strong>{money(payment["amount_cents"])}</strong> '
-                             f'· Receipt {esc(payment["receipt"])}. No money moved.</p>')
+            if rescheduling:
+                body += f'<p class="notice">Current appointment: {display_slot(row["slot"])}.</p>'
             label = "Reschedule appointment" if state == "booked" else "Confirm appointment"
             if state == "ready" and self_pay(db, row["id"]):
                 label = "Review test payment"
@@ -616,7 +626,8 @@ class Handler(BaseHTTPRequestHandler):
                          f'<button>{label}</button></form>')
             else:
                 body += "<p>No demo appointments are available.</p>"
-            return page(STATUS[state], card(name, body), view="patient", step=2)
+            return page("Reschedule appointment" if rescheduling else STATUS[state], card(name, body),
+                        view="patient", step=2)
         messages = {
             "review": "Your counselor request is in the practice queue. Booking opens after approval.",
             "declined": "The practice will follow up about another option.",
@@ -639,7 +650,7 @@ class Handler(BaseHTTPRequestHandler):
                            f'<p>{display_slot(row["slot"])}</p>')
                 with database() as db:
                     message += self.confirmation_status(db, row["id"])
-                return page("Booked", card("Maria Rivera, LCSW", message), view="patient", step=2)
+                return page("Appointment confirmed", card("Maria Rivera, LCSW", message), view="patient")
             message = "<p>A prior booking attempt needs verification before you book again.</p>"
             if remote["appointment_id"]:
                 message += form(path + "/nex-verify", "Check NexHealth booking")
@@ -949,6 +960,8 @@ class Handler(BaseHTTPRequestHandler):
             previous = data.get("previous", [""])[0]
             if slot == row["slot"]:
                 return destination
+            if state == "booked" and (row["scenario"] != "existing" or row["booked_at"] is not None):
+                return None
             if slot not in slots() or previous != (row["slot"] or ""):
                 return None
             if state == "ready" and self_pay(db, request_id):

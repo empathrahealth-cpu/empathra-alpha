@@ -106,3 +106,7 @@ footer { color: var(--muted); font-size: .85rem; }
 .ledger { width: 100%; border-collapse: collapse; text-align: left; }
 .ledger th, .ledger td { padding: 10px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 .ledger thead { background: #eff6ff; }
+
+.practice-lockup { display: flex; align-items: center; gap: 12px; color: #244a3c; }
+.practice-lockup strong { font-family: Georgia, serif; font-weight: 600; font-size: 1.25rem; }
+.practice-mark { display: grid; place-items: center; width: 40px; height: 40px; flex: 0 0 40px; background: #244a3c; color: #f7f0dd; border-radius: 50% 50% 50% 12px; font: 600 1.35rem Georgia, serif; }

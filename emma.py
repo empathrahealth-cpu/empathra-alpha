@@ -14,9 +14,10 @@ from aiohttp import BasicAuth, ClientSession, ClientTimeout, DummyCookieJar, WSM
 
 from app import Handler, PHONE_INTENTS, ThreadingHTTPServer, database, initialize
 
+from practice_brand import practice_name, sms_sender_name
+
 LOG = logging.getLogger("empathra.emma")
 REALTIME_URL = "wss://api.openai.com/v1/realtime"
-DEFAULT_PRACTICE_NAME = "Willow Creek Therapy"
 INSTRUCTIONS = """
 You are Emma, the practice's automated intake assistant in a fictional test environment.
 Speak with warmth and grounded confidence at an unhurried pace. Ask one question per turn.
@@ -40,11 +41,11 @@ SMS_DIALOGUE = """
 After a successful new-client request, say: I can send you a link so you can take a look at your own pace.
 You can review counselor profiles privately, see what they specialize in, and choose insurance or self-pay.
 For a successful reschedule request, say: I can send you a link to open your appointment options on your phone.
-For either path, pause briefly and ask: Would you like me to send one text from Empathra to the number
+For either path, pause briefly and ask: Would you like me to send one text from {sender} to the number
 you called from? Message and data rates may apply.
 Wait for a clear yes to that question before calling send_demo_link. A yes to booking or to the earlier
 intent question is not consent to text. Acknowledge a no without sending anything.
-If the tool status is queued, say: Look for a text from Empathra. Tap the link whenever you're ready.
+If the tool status is queued, say: Look for a text from {sender}. Tap the link whenever you're ready.
 You can check your next step there. If the status is unknown, say you couldn't confirm the text was sent.
 If the tool fails, say the text couldn't be sent and that the tester can continue from the dashboard.
 Allow time for the caller to respond before closing. Do not claim delivery or automatically end the call.
@@ -59,12 +60,12 @@ Do not ask for SMS consent or say that a link will be sent.
 
 
 def voice_dialogue(texting):
-    practice = " ".join(os.environ.get("EMPATHRA_PRACTICE_NAME", "").split())[:80] or DEFAULT_PRACTICE_NAME
+    practice = practice_name()
     greeting = (f"Hi, thanks for calling {practice}. I'm Emma, the automated intake assistant. "
                 "This is a demo, so please use fictional details. I can help you get started with therapy, "
                 "change an appointment, or leave a request for the practice. How can I help today?")
     instructions = (f"The practice's display name is {json.dumps(practice)}. Use that name when referring "
-                    f"to the practice.\n\n{INSTRUCTIONS}\n\n{SMS_DIALOGUE if texting else NO_SMS_DIALOGUE}")
+                    f"to the practice.\n\n{INSTRUCTIONS}\n\n{SMS_DIALOGUE.format(sender=sms_sender_name()) if texting else NO_SMS_DIALOGUE}")
     return greeting, instructions
 
 
@@ -112,7 +113,7 @@ async def send_demo_link(client, call_sid, consent):
     origin = urlsplit(os.environ["EMPATHRA_TWILIO_VOICE_URL"])
     link = f"https://{origin.netloc}/handoff/{token}"
     data = {"From": os.environ["EMPATHRA_TWILIO_NUMBER"], "To": os.environ["EMPATHRA_TEST_CALLER"],
-            "Body": f"Empathra demo: Continue your request in your browser: {link}"}
+            "Body": f"{sms_sender_name()}: Continue your request: {link} Reply STOP to opt out or HELP for help."}
     status = "sending"
     try:
         async with client.post(f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages.json",

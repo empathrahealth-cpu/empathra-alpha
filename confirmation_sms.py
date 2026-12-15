@@ -7,6 +7,9 @@ from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
+from practice_brand import sms_sender_name
+
+
 def settings():
     account = os.environ.get("TWILIO_ACCOUNT_SID", "")
     service = os.environ.get("TWILIO_MESSAGING_SERVICE_SID", "")
@@ -33,7 +36,7 @@ def send(config):
     credentials = base64.b64encode(f"{account}:{token}".encode()).decode()
     message = urlencode({
         "MessagingServiceSid": service, "From": sender, "To": recipient,
-        "Body": "Empathra demo: Your appointment is confirmed. Reply STOP to opt out or HELP for help.",
+        "Body": f"{sms_sender_name()}: Your appointment is confirmed. Reply STOP to opt out or HELP for help.",
     }).encode()
     request = Request(f"https://api.twilio.com/2010-04-01/Accounts/{account}/Messages.json",
                       data=message, headers={"Authorization": f"Basic {credentials}",
