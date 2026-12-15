@@ -118,7 +118,7 @@ def candidates(conn, limit=MAX_PER_RUN):
                        WHERE p.approved=true AND p.suppressed=false
                          AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.email=lower(p.email))
                          AND NOT EXISTS(SELECT 1 FROM activity a
-                           WHERE a.email=lower(p.email) AND a.action='sent')
+                           WHERE a.email=lower(p.email) AND a.action IN ('sent','drafted'))
                        ORDER BY p.id LIMIT %s""", (limit,))
         return cur.fetchall()
 
@@ -154,8 +154,8 @@ def send_approved():
     # Hold lock while selecting and sending to prevent duplicate concurrent invocations.
     with connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT pg_try_advisory_xact_lock(68729013)")
-            if not cur.fetchone()["pg_try_advisory_xact_lock"]:
+            cur.execute("SELECT pg_try_advisory_lock(68729013) AS locked")
+            if not cur.fetchone()["locked"]:
                 raise RuntimeError("Another send is in progress")
         check_inbox(conn)  # fail closed if replies can't be checked
         with conn.cursor() as cur:
