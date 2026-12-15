@@ -12,7 +12,8 @@ import psycopg
 from founding20 import build_mime
 
 TARGET = "dm41fan@gmail.com"
-ACTION = "branded_test_sent_20261215"
+ACTION = "drafted"
+MARKER = "branded_test_reserved_20261215"
 
 
 def send_once(smtp_factory=None):
@@ -37,7 +38,7 @@ def send_once(smtp_factory=None):
         # Serialize only this one-time operation across concurrent shell sessions.
         with conn.cursor() as cur:
             cur.execute("SELECT pg_advisory_xact_lock(68729012)")
-            cur.execute("SELECT count(*) FROM activity WHERE email=%s AND action=%s", (TARGET, ACTION))
+            cur.execute("SELECT count(*) FROM activity WHERE email=%s AND action=%s AND detail LIKE %s", (TARGET, ACTION, MARKER + "%"))
             if cur.fetchone()[0]:
                 raise RuntimeError("Branded test has already run; refusing duplicate")
             cur.execute("SELECT count(*) FROM suppressions WHERE lower(email)=%s", (TARGET,))
@@ -47,7 +48,7 @@ def send_once(smtp_factory=None):
             # Reserve the one-time action before attempting SMTP, so an
             # uncertain delivery outcome cannot lead to accidental retries.
             cur.execute("INSERT INTO activity(email,action,detail) VALUES (%s,%s,%s)",
-                        (TARGET, ACTION, "Reserved one-time branded rendering test; SMTP result may be uncertain"))
+                        (TARGET, ACTION, MARKER + " | reserved; SMTP result may be uncertain"))
             conn.commit()
 
     try:
@@ -63,8 +64,8 @@ def send_once(smtp_factory=None):
 
     with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as conn:
         with conn.cursor() as cur:
-            cur.execute("UPDATE activity SET detail=%s WHERE email=%s AND action=%s",
-                        ("SMTP accepted branded Gmail rendering test", TARGET, ACTION))
+            cur.execute("UPDATE activity SET detail=%s WHERE email=%s AND action=%s AND detail LIKE %s",
+                        (MARKER + " | SMTP accepted branded Gmail rendering test", TARGET, ACTION, MARKER + "%"))
     return {"status": "sent", "recipient": TARGET, "suppression_retained": True}
 
 
