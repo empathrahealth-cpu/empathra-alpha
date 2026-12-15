@@ -62,12 +62,11 @@ def validate(record):
     return item
 
 
-def import_file(path):
-    with open(path, encoding="utf-8") as stream:
-        records = json.load(stream)
-    if not isinstance(records, list) or len(records) > 500:
-        raise ValueError("Import must be a JSON array with at most 500 prospects")
-    items = [validate(record) for record in records]  # validate entire input before any write
+def import_records(records):
+    """Atomically import validated research; never trust source approval flags."""
+    if not isinstance(records, list) or len(records) > 100:
+        raise ValueError("Import must be a JSON array with at most 100 prospects")
+    items = [validate(record) for record in records]
     if len({item["email"] for item in items}) != len(items):
         raise ValueError("Duplicate emails within import")
     with connection() as conn:
@@ -86,6 +85,10 @@ def import_file(path):
                 count += cur.rowcount
         return count
 
+
+def import_file(path):
+    with open(path, encoding="utf-8") as stream:
+        return import_records(json.load(stream))
 
 def list_prospects():
     with connection() as conn:
