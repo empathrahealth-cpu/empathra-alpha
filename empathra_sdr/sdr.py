@@ -88,8 +88,8 @@ def mail_content(prospect, postal_address):
             "We're inviting 20 practices to help shape our early product, with free alpha participation and direct input into the roadmap.\n\n"
             "Emma is designed to simplify intake and scheduling while letting clinicians manage appointment approvals. "
             "The demo is at https://empathra.ai. Would you be open to a brief conversation?\n\n"
-            text_signature() + "\n"
-            "To opt out of Empathra outreach, reply STOP or unsubscribe.\n")
+            + text_signature() + "\n"
+            + "To opt out of Empathra outreach, reply STOP or unsubscribe.\n")
     return subject, body
 
 
