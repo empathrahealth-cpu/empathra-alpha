@@ -137,6 +137,9 @@ def initialize():
             db.execute("ALTER TABLE booking_texts ADD COLUMN message_sid TEXT")
         if "error_code" not in columns:
             db.execute("ALTER TABLE booking_texts ADD COLUMN error_code INTEGER")
+        phone_columns = {row["name"] for row in db.execute("PRAGMA table_info(phone_calls)")}
+        if "caller_number" not in phone_columns:
+            db.execute("ALTER TABLE phone_calls ADD COLUMN caller_number TEXT")
 
 
 def slots():
@@ -321,11 +324,14 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("INSERT OR IGNORE INTO booking_texts(request_id, status) VALUES (?, 'pending')", (request_id,))
 
     def dispatch_confirmation(self, request_id):
-        config = confirmation_sms.settings()
-        if not config:
-            return
         token = secrets.token_urlsafe(32)
         with database() as db:
+            call = db.execute(
+                """SELECT caller_number FROM phone_intake_links JOIN phone_calls USING (call_sid)
+                   WHERE request_id = ?""", (request_id,)).fetchone()
+            config = confirmation_sms.settings(call["caller_number"]) if call else None
+            if not config:
+                return
             claimed = db.execute(
                 """UPDATE booking_texts SET status = 'sending' WHERE request_id = ? AND status = 'pending'
                    AND EXISTS(SELECT 1 FROM requests WHERE id = ? AND state = 'booked')""",
@@ -1072,14 +1078,15 @@ class Handler(BaseHTTPRequestHandler):
                 or data.get("To") != [number] or data.get("Direction") != ["inbound"]):
             return self.reply("Forbidden.", 403, "text/plain; charset=utf-8")
 
-        caller = os.environ.get("EMPATHRA_TEST_CALLER", "")
+        callers = data.get("From", [])
+        caller = callers[0] if len(callers) == 1 else ""
         call_sid = data.get("CallSid", [""])[0]
         if (os.environ.get("EMPATHRA_MEDIA_SERVER") == "1" and os.environ.get("OPENAI_API_KEY")
-                and caller and data.get("From") == [caller] and re.fullmatch(r"CA[a-fA-F0-9]{32}", call_sid)):
+                and caller in confirmation_sms.demo_callers() and re.fullmatch(r"CA[a-fA-F0-9]{32}", call_sid)):
             with database() as db:
                 db.execute(
-                    "INSERT OR IGNORE INTO phone_calls(call_sid, grant, expires) VALUES (?, ?, ?)",
-                    (call_sid, secrets.token_urlsafe(24), int(time.time()) + 60))
+                    "INSERT OR IGNORE INTO phone_calls(call_sid, grant, expires, caller_number) VALUES (?, ?, ?, ?)",
+                    (call_sid, secrets.token_urlsafe(24), int(time.time()) + 60, caller))
                 grant = db.execute("SELECT grant FROM phone_calls WHERE call_sid = ?", (call_sid,)).fetchone()["grant"]
             stream_url = "wss://" + urlsplit(url).netloc + "/twilio/media"
             return self.reply(

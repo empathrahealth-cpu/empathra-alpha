@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from aiohttp import BasicAuth, ClientSession, ClientTimeout, DummyCookieJar, WSMsgType, web
 
 from app import Handler, PHONE_INTENTS, ThreadingHTTPServer, database, initialize
+from confirmation_sms import demo_caller, demo_callers
 
 from practice_brand import practice_name
 
@@ -116,7 +117,8 @@ TEXT_TOOL = {
 def sms_config():
     account = os.environ.get("TWILIO_ACCOUNT_SID", "")
     if (os.environ.get("EMPATHRA_SMS_ENABLED") == "1" and re.fullmatch(r"AC[a-fA-F0-9]{32}", account)
-            and all(os.environ.get(name) for name in ("TWILIO_AUTH_TOKEN", "EMPATHRA_TEST_CALLER",
+            and demo_callers()
+            and all(os.environ.get(name) for name in ("TWILIO_AUTH_TOKEN",
                                                       "EMPATHRA_TWILIO_NUMBER", "EMPATHRA_TWILIO_VOICE_URL"))):
         return account
     return None
@@ -129,9 +131,12 @@ async def send_demo_link(client, call_sid, consent):
     token = secrets.token_urlsafe(32)
     with database() as db:
         db.execute("BEGIN IMMEDIATE")
-        call = db.execute("SELECT intent FROM phone_calls WHERE call_sid = ? AND connected = 1",
+        call = db.execute("SELECT intent, caller_number FROM phone_calls WHERE call_sid = ? AND connected = 1",
                           (call_sid,)).fetchone()
         if not call or call["intent"] not in {"new_client", "reschedule"}:
+            return "unavailable"
+        recipient = demo_caller(call["caller_number"])
+        if not recipient:
             return "unavailable"
         prior = db.execute("SELECT status FROM phone_texts WHERE call_sid = ?", (call_sid,)).fetchone()
         if prior:
@@ -140,7 +145,7 @@ async def send_demo_link(client, call_sid, consent):
                    (call_sid, hashlib.sha256(token.encode()).hexdigest(), int(time.time()) + 1800))
     origin = urlsplit(os.environ["EMPATHRA_TWILIO_VOICE_URL"])
     link = f"https://{origin.netloc}/handoff/{token}"
-    data = {"From": os.environ["EMPATHRA_TWILIO_NUMBER"], "To": os.environ["EMPATHRA_TEST_CALLER"],
+    data = {"From": os.environ["EMPATHRA_TWILIO_NUMBER"], "To": recipient,
             "Body": f"{practice_name()}: Continue your request: {link} Reply STOP to opt out or HELP for help."}
     status = "sending"
     try:

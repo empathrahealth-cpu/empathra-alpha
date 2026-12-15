@@ -35,9 +35,21 @@ def message_settings(recipient):
     return None
 
 
-def settings():
+def demo_callers():
+    values = [os.environ.get("EMPATHRA_TEST_CALLER", "")]
+    values.extend(os.environ.get("EMPATHRA_ADDITIONAL_TEST_CALLERS", "").split(","))
+    return {number for number in map(str.strip, values) if re.fullmatch(r"\+[1-9][0-9]{7,14}", number)}
+
+
+def demo_caller(recorded_number):
+    # Calls recorded before the allowlist was added could only come from the original test phone.
+    number = recorded_number if recorded_number is not None else os.environ.get("EMPATHRA_TEST_CALLER", "").strip()
+    return number if number in demo_callers() else ""
+
+
+def settings(recipient=None):
     if os.environ.get("EMPATHRA_CONFIRMATION_SMS_ENABLED") == "1":
-        return message_settings(os.environ.get("EMPATHRA_TEST_CALLER", ""))
+        return message_settings(demo_caller(recipient))
     return None
 
 
