@@ -32,7 +32,7 @@ class BrandedTemplateTests(unittest.TestCase):
             msg = founding20.build_mime("Jordan", asset_dir=directory)
             html = msg.get_body(preferencelist=("html",))
             self.assertIsNotNone(html)
-            self.assertEqual(len(list(html.iter_attachments())), 2)
+            self.assertEqual(len([part for part in msg.walk() if part.get_content_maintype() == "image"]), 2)
             self.assertIn("text/plain", str(msg))
             self.assertIn("multipart/related", str(msg))
             self.assertNotIn("To:", str(msg))
