@@ -1,0 +1,225 @@
+"""Manual, PostgreSQL-only Founding 20 campaign administration.
+
+No scheduled sending or mailbox polling is started by this module. The old
+SQLite prototype must never be used for production outreach. Patient PHI is
+neither accepted nor recorded.
+
+Commands: import PATH, list, approve ADDRESS, suppress ADDRESS, dry-run, send.
+Every live send requires environment gates, a checked IMAP inbox and a
+PostgreSQL-approved recipient; SEND_ENABLED defaults to false.
+"""
+import argparse
+import json
+import os
+import re
+import smtplib
+import ssl
+from datetime import datetime, timezone
+from email.utils import parseaddr
+from urllib.parse import urlparse
+
+import psycopg
+from psycopg.rows import dict_row
+from founding20 import build_mime
+from inbox import check_inbox
+from suppression import suppress, is_suppressed
+
+REQUIRED = ("practice_name", "email", "website", "source_url",
+            "contact_name", "personalization", "business_phone", "county")
+ALLOWED_COUNTIES = {"gwinnett", "hall", "forsyth"}
+BASIC_EMAIL = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_\u0060{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+MAX_PER_RUN = 5
+
+
+def connection():
+    url = os.environ.get("DATABASE_URL", "")
+    if not url:
+        raise RuntimeError("PostgreSQL DATABASE_URL is required. SQLite is not supported.")
+    return psycopg.connect(url, connect_timeout=5, row_factory=dict_row)
+
+
+def validate(record):
+    if not isinstance(record, dict) or any(
+        not isinstance(record.get(key), str) or not record[key].strip()
+        for key in REQUIRED
+    ):
+        raise ValueError("Every prospect requires all eight factual fields")
+    item = {key: record[key].strip() for key in REQUIRED}
+    item["email"] = item["email"].lower()
+    if not BASIC_EMAIL.fullmatch(item["email"]) or parseaddr(item["email"])[1] != item["email"]:
+        raise ValueError("Invalid prospect business email")
+    if item["county"].lower() not in ALLOWED_COUNTIES:
+        raise ValueError("Prospect county must be Gwinnett, Hall, or Forsyth")
+    for field in ("website", "source_url"):
+        parsed = urlparse(item[field])
+        if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+            raise ValueError("Website and source must be HTTPS public URLs")
+    for field in REQUIRED:
+        if len(item[field]) > 2000:
+            raise ValueError("Prospect field too long")
+    if "@" in item["personalization"]:
+        raise ValueError("Personalization must not contain other email addresses")
+    return item
+
+
+def import_file(path):
+    with open(path, encoding="utf-8") as stream:
+        records = json.load(stream)
+    if not isinstance(records, list) or len(records) > 500:
+        raise ValueError("Import must be a JSON array with at most 500 prospects")
+    items = [validate(record) for record in records]  # validate entire input before any write
+    if len({item["email"] for item in items}) != len(items):
+        raise ValueError("Duplicate emails within import")
+    with connection() as conn:
+        count = 0
+        for item in items:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """INSERT INTO prospects
+                       (practice_name,email,website,source_url,contact_name,
+                        personalization,business_phone,county,approved,suppressed)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false,
+                               EXISTS(SELECT 1 FROM suppressions WHERE email=%s))
+                       ON CONFLICT (email) DO NOTHING""",
+                    tuple(item[field] for field in REQUIRED) + (item["email"],)
+                )
+                count += cur.rowcount
+        return count
+
+
+def list_prospects():
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT practice_name,email,county,approved,suppressed,
+                                  website,source_url,personalization
+                           FROM prospects ORDER BY id LIMIT 200""")
+            return cur.fetchall()
+
+
+def set_approval(address):
+    address = address.strip().lower()
+    with connection() as conn:
+        if is_suppressed(conn, address):
+            raise RuntimeError("Cannot approve a suppressed contact")
+        with conn.cursor() as cur:
+            cur.execute("UPDATE prospects SET approved=true WHERE email=%s AND suppressed=false RETURNING email",
+                        (address,))
+            if not cur.fetchone():
+                raise ValueError("Prospect not found or suppressed")
+            cur.execute("INSERT INTO activity(email,action,detail) VALUES (%s,'approved','Explicit manual SDR approval')",
+                        (address,))
+    return True
+
+
+def candidates(conn, limit=MAX_PER_RUN):
+    with conn.cursor() as cur:
+        cur.execute("""SELECT p.*
+                       FROM prospects p
+                       WHERE p.approved=true AND p.suppressed=false
+                         AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.email=lower(p.email))
+                         AND NOT EXISTS(SELECT 1 FROM activity a
+                           WHERE a.email=lower(p.email) AND a.action='sent')
+                       ORDER BY p.id LIMIT %s""", (limit,))
+        return cur.fetchall()
+
+
+def dry_run():
+    with connection() as conn:
+        rows = candidates(conn)
+    return [
+        {"practice_name": p["practice_name"], "email": p["email"],
+         "subject": "A question about your practice"}
+        for p in rows
+    ]
+
+
+def require_send_configuration():
+    if os.getenv("SEND_ENABLED", "false").lower() != "true":
+        raise RuntimeError("Campaign sending disabled")
+    if os.getenv("SDR_IMAP_CHECK_ENABLED", "false").lower() != "true":
+        raise RuntimeError("Reply scanning required before campaign send")
+    if os.getenv("SMTP_USER", "").strip().lower() != "sales@empathra.ai":
+        raise RuntimeError("Unrecognized sending address")
+    if not os.getenv("SMTP_PASSWORD") or not os.getenv("IMAP_PASSWORD"):
+        raise RuntimeError("Mailbox credentials unavailable")
+    if not os.getenv("BUSINESS_POSTAL_ADDRESS"):
+        raise RuntimeError("Business postal address required")
+    if not os.getenv("DATABASE_URL"):
+        raise RuntimeError("Durable PostgreSQL required")
+
+
+def send_approved():
+    require_send_configuration()
+    sent = []
+    # Hold lock while selecting and sending to prevent duplicate concurrent invocations.
+    with connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_try_advisory_xact_lock(68729013)")
+            if not cur.fetchone()["pg_try_advisory_xact_lock"]:
+                raise RuntimeError("Another send is in progress")
+        check_inbox(conn)  # fail closed if replies can't be checked
+        with conn.cursor() as cur:
+            cur.execute("""SELECT count(*) AS n FROM activity WHERE action='sent'
+                           AND created_at >= date_trunc('day', now() AT TIME ZONE 'America/New_York')
+                               AT TIME ZONE 'America/New_York'""")
+            already = cur.fetchone()["n"]
+        remaining = max(0, min(MAX_PER_RUN, int(os.getenv("DAILY_SEND_LIMIT", "5"))) - already)
+        rows = candidates(conn, remaining)
+        for p in rows:
+            if is_suppressed(conn, p["email"]):
+                continue
+            msg = build_mime(p["contact_name"], p["personalization"])
+            msg["To"] = p["email"]
+            # Reserve intent before SMTP, so uncertain outcomes cannot trigger a blind resend.
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO activity(email,action,detail) VALUES (%s,'drafted',%s)",
+                            (p["email"], "Delivery attempt reserved; verify manually before retry"))
+            conn.commit()
+            try:
+                with smtplib.SMTP_SSL(os.getenv("SMTP_HOST", "mail.privateemail.com"),
+                                      int(os.getenv("SMTP_PORT", "465")),
+                                      context=ssl.create_default_context(), timeout=15) as smtp:
+                    smtp.login(os.getenv("SMTP_AUTH_USER", os.getenv("SMTP_USER")),
+                               os.getenv("SMTP_PASSWORD"))
+                    smtp.send_message(msg)
+            except Exception:
+                # Leave drafted attempt. Exclude this prospect in future attempts until reconciliation.
+                raise
+            with conn.cursor() as cur:
+                cur.execute("INSERT INTO activity(email,action,detail) VALUES (%s,'sent',%s)",
+                            (p["email"], msg["Subject"]))
+            conn.commit()
+            sent.append(p["email"])
+    return sent
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Manual, persistent Empathra Founding 20 SDR")
+    parser.add_argument("command", choices=["import", "list", "approve", "suppress", "dry-run", "send"])
+    parser.add_argument("value", nargs="?")
+    args = parser.parse_args()
+    if args.command == "import":
+        if not args.value:
+            parser.error("JSON path required")
+        print({"imported_unapproved": import_file(args.value)})
+    elif args.command == "list":
+        for row in list_prospects():
+            print({key: row[key] for key in ("practice_name", "email", "county", "approved", "suppressed")})
+    elif args.command == "approve":
+        if not args.value:
+            parser.error("Email address required")
+        print({"approved": set_approval(args.value)})
+    elif args.command == "suppress":
+        if not args.value:
+            parser.error("Email address required")
+        with connection() as conn:
+            suppress(conn, args.value, "manual")
+        print({"suppressed": True})
+    elif args.command == "dry-run":
+        print(json.dumps(dry_run(), indent=2))
+    else:
+        print({"smtp_accepted": send_approved()})
+
+
+if __name__ == "__main__":
+    main()
