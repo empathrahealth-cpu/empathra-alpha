@@ -106,6 +106,9 @@ def initialize():
                 call_sid TEXT PRIMARY KEY, answered_at INTEGER NOT NULL
             );
             CREATE TABLE IF NOT EXISTS patient_sessions (session TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS therapist_demo_links (
+                token_hash TEXT PRIMARY KEY, request_id TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS booking_texts (
                 request_id TEXT PRIMARY KEY, status TEXT NOT NULL
             );
@@ -208,7 +211,7 @@ def page(title, body, intro="", *, view="calls", step=None):
 
 class Handler(BaseHTTPRequestHandler):
     def log_request(self, code="-", size="-"):
-        line = re.sub(r"/handoff/[^\s]+", "/handoff/[redacted]", self.requestline)
+        line = re.sub(r"(/(?:handoff|therapist-demo)/)[^\s]+", r"\1[redacted]", self.requestline)
         self.log_message('"%s" %s %s', line, str(code), str(size))
 
     def session(self):
@@ -328,6 +331,12 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.demo = self.session()
         path = urlsplit(self.path).path
+        if path == "/therapist-demo":
+            return self.reply(page(
+                "Therapist phone demo", card("New client review", form(path, "Start demo")),
+                "Try approving a fictional intake request from your phone.", view="patient"))
+        if (preview := re.fullmatch(r"/therapist-demo/([a-zA-Z0-9_-]{43})", path)):
+            return self.therapist_demo(preview[1])
         ocr_assets = {
             "/figma-caller/ocr/worker.min.js": "text/javascript",
             "/figma-caller/ocr/tesseract-core-lstm.wasm.js": "text/javascript",
@@ -818,6 +827,13 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path == "/twilio/voice":
             return self.twilio_voice(data)
+        if path == "/therapist-demo":
+            return self.start_therapist_demo()
+        if (preview := re.fullmatch(r"/therapist-demo/([a-zA-Z0-9_-]{43})", path)):
+            decision = data.get("decision", [""])
+            if decision not in (["approve"], ["decline"]):
+                return self.error_page("Choose one review decision.", 400)
+            return self.therapist_demo(preview[1], decision=decision[0])
         self.patient = self.patient_session()
         if self.patient and not re.fullmatch(
             r"/(?:handoff/[a-zA-Z0-9_-]{43}|request/[a-f0-9]{32}/(?:insurance|choose|book|nex-book|nex-verify|confirmation-text))", path
@@ -964,6 +980,56 @@ class Handler(BaseHTTPRequestHandler):
             db.execute("INSERT INTO phone_intake_links(call_sid, request_id) VALUES (?, ?)",
                        (call_sid, destination.rsplit("/", 1)[1]))
         return destination
+
+    def start_therapist_demo(self):
+        token = secrets.token_urlsafe(32)
+        request_id = secrets.token_hex(16)
+        now = int(time.time())
+        with database() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("""DELETE FROM requests WHERE id IN
+                          (SELECT request_id FROM therapist_demo_links WHERE expires <= ?)""", (now,))
+            db.execute("DELETE FROM therapist_demo_links WHERE expires <= ?", (now,))
+            db.execute("""INSERT INTO requests(id, session, scenario, state, provider)
+                          VALUES (?, ?, 'review', 'review', 'james')""", (request_id, secrets.token_hex(24)))
+            db.execute("INSERT INTO therapist_demo_links VALUES (?, ?, ?)",
+                       (hashlib.sha256(token.encode()).hexdigest(), request_id, now + 3600))
+        return self.redirect(f"/therapist-demo/{token}")
+
+    def therapist_demo(self, token, *, decision=None):
+        path = f"/therapist-demo/{token}"
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        with database() as db:
+            if decision:
+                db.execute("BEGIN IMMEDIATE")
+            row = db.execute(
+                """SELECT requests.* FROM therapist_demo_links JOIN requests
+                   ON requests.id = therapist_demo_links.request_id
+                   WHERE token_hash = ? AND expires > ?""", (token_hash, int(time.time()))).fetchone()
+            if row and decision:
+                state = "ready" if decision == "approve" else "declined"
+                db.execute("UPDATE requests SET state = ? WHERE id = ? AND state = 'review'", (state, row["id"]))
+                return self.redirect(path)
+        if not row:
+            return self.reply(page("Demo link expired", card("Review a sample request",
+                                   '<p><a href="/therapist-demo">Start a new demo</a></p>'), view="patient"), 404)
+
+        _, name, need, plan = SCENARIOS[row["scenario"]]
+        counselor = PROVIDERS[row["provider"]][0]
+        details = (f"<p><strong>Assigned counselor</strong><br>{esc(counselor)}</p>"
+                   f"<p><strong>Requested specialty</strong><br>{esc(need)}</p>"
+                   f"<p><strong>Payment preference</strong><br>{esc(plan)} · sample plan</p>")
+        if row["state"] == "review":
+            details += (form(path, "Approve for scheduling", field("decision", "approve")) +
+                        form(path, "Request practice follow-up", field("decision", "decline"), css="secondary"))
+        elif row["state"] == "ready":
+            details += '<p class="notice" role="status">Approved. The sample request is ready for scheduling.</p>'
+        else:
+            details += '<p class="notice" role="status">Practice follow-up requested. Scheduling remains on hold.</p>'
+        if row["state"] != "review":
+            details += '<p><a href="/therapist-demo">Start another demo</a></p>'
+        return self.reply(page("Review intake request", card(esc(name), details),
+                               "Therapist preview with fictional information.", view="patient"))
 
     def start(self, db, scenario):
         if scenario not in SCENARIOS:
