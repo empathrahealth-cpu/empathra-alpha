@@ -136,11 +136,25 @@ footer{margin-top:24px;font-size:12px;color:#867795}
 <p class="sub">Only verified, reviewed prospects will appear here. Never upload patient data.</p>
 <table><thead><tr><th>Practice</th><th>Public email</th><th>County</th><th>Status</th></tr></thead><tbody>""" +
 entries + """</tbody></table></section>
-<section class="section"><h2>Launch controls</h2>
+<section class="section"><h2>Approved email creative</h2><p><a href="/preview/founding20">Preview the Founding 20 HTML email</a> (read-only; no email sent).</p></section><section class="section"><h2>Launch controls</h2>
 <p>Campaign delivery disabled. Secure mailbox verification, durable production database,
 suppression handling, approved recipients and compliant email footer must be tested before launch.</p></section>
 <footer>Empathra Health · Internal development dashboard · Do not use for patient information</footer>
 </main></body></html>""")
+
+
+def branded_preview():
+    """Read-only, authenticated browser preview with both images embedded."""
+    from founding20 import render, ROOT
+    _, _, document = render("there")
+    for cid, filename, subtype in (
+        ("empathra-logo", "empathra-logo.png", "png"),
+        ("empathra-session-hero", "empathra-session-hero.jpg", "jpeg"),
+    ):
+        with open(ROOT / "templates" / filename, "rb") as f:
+            encoded = base64.b64encode(f.read()).decode("ascii")
+        document = document.replace("cid:" + cid, "data:image/" + subtype + ";base64," + encoded)
+    return document
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -150,7 +164,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, "application/json",
                        json.dumps({"ok": True, "component": "empathra-sdr"}).encode())
             return
-        if route != "/":
+        if route not in ("/", "/preview/founding20"):
             self.reply(404, "application/json", b'{"error":"not_found"}')
             return
         secret = os.getenv("SDR_ADMIN_PASSWORD", "")
@@ -174,6 +188,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if route == "/preview/founding20":
+            try:
+                self.reply(200, "text/html; charset=utf-8", branded_preview().encode("utf-8"))
+            except (OSError, ValueError):
+                self.reply(503, "text/plain; charset=utf-8", b"Branded preview not configured")
+            return
         self.reply(200, "text/html; charset=utf-8", page().encode("utf-8"))
 
     def reply(self, status, mime, payload):
@@ -183,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
