@@ -933,7 +933,7 @@ class Handler(BaseHTTPRequestHandler):
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 f'<Response><Connect><Stream url="{esc(stream_url)}">'
                 f'<Parameter name="grant" value="{esc(grant)}"/></Stream></Connect>'
-                '<Hangup/></Response>',
+                f'<Say>Thank you for calling {esc(practice_name())}.</Say><Hangup/></Response>',
                 mime="text/xml; charset=utf-8",
             )
         return self.reply(
