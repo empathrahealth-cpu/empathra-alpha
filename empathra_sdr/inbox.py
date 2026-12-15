@@ -36,7 +36,7 @@ def check_inbox(conn, imap_factory=imaplib.IMAP4_SSL):
     password = os.getenv("IMAP_PASSWORD")
     if not password:
         raise RuntimeError("IMAP_PASSWORD missing")
-    username = os.getenv("IMAP_USER", "sales@empathra.ai")
+    username = os.getenv("IMAP_AUTH_USER", os.getenv("IMAP_USER", "sales@empathra.ai"))
     found = 0
     with imap_factory(os.getenv("IMAP_HOST", "mail.privateemail.com"),
                       int(os.getenv("IMAP_PORT", "993"))) as client:
