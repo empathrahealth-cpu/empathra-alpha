@@ -35,7 +35,7 @@ class BrandedTemplateTests(unittest.TestCase):
             self.assertEqual(len([part for part in msg.walk() if part.get_content_maintype() == "image"]), 2)
             self.assertIn("text/plain", str(msg))
             self.assertIn("multipart/related", str(msg))
-            self.assertNotIn("To:", str(msg))
+            self.assertNotIn("To", msg)
 
 
 if __name__ == "__main__":
