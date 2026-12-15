@@ -13,6 +13,7 @@ from email.utils import make_msgid
 import psycopg
 from inbox import check_inbox
 from suppression import is_suppressed
+from signature import text_signature
 
 
 def require_configuration():
@@ -31,6 +32,7 @@ def send_test(send_func=None):
     if os.environ.get("SDR_TEST_SEND_ENABLED", "false").lower() != "true":
         raise RuntimeError("Explicit test sending switch not enabled")
     user = os.environ.get("SMTP_USER", "").strip().lower()
+    auth_user = os.environ.get("SMTP_AUTH_USER", user).strip().lower()
     password = os.environ.get("SMTP_PASSWORD", "")
     if user != "sales@empathra.ai" or not password:
         raise RuntimeError("SMTP_USER and SMTP_PASSWORD must be configured")
@@ -50,7 +52,7 @@ def send_test(send_func=None):
         "This is the authorized Empathra SDR test email.\n\n"
         "Please reply with INTERESTED. The test system should record your reply "
         "and prevent any subsequent outreach to your address.\n\n"
-        "Anthony Clark | Empathra\n" + address_footer + "\n"
+        text_signature()
     )
     if send_func is not None:
         send_func(message)
@@ -58,7 +60,7 @@ def send_test(send_func=None):
     with smtplib.SMTP_SSL(os.environ.get("SMTP_HOST", "mail.privateemail.com"),
                           int(os.environ.get("SMTP_PORT", "465")),
                           context=ssl.create_default_context(), timeout=15) as server:
-        server.login(user, password)
+        server.login(auth_user, password)
         server.send_message(message)
     return "sent"
 
