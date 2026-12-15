@@ -4,6 +4,7 @@ Protected using HTTP Basic authentication over Render's HTTPS frontend.
 No patient data. No prospect imports or mutation routes.
 """
 import base64
+import binascii
 import hmac
 import html
 import json
@@ -138,7 +139,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = base64.b64decode(auth[6:], validate=True).decode("utf-8")
                 username, password = data.split(":", 1)
                 authenticated = hmac.compare_digest(username, "admin") and hmac.compare_digest(password, secret)
-            except (ValueError, UnicodeDecodeError):
+            except (ValueError, UnicodeDecodeError, binascii.Error):
                 pass
         if not authenticated:
             self.send_response(401)
