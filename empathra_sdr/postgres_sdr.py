@@ -15,13 +15,14 @@ import re
 import smtplib
 import ssl
 from datetime import datetime, timezone
-from email.utils import parseaddr
+from email.utils import parseaddr, formatdate
 from urllib.parse import urlparse
 
 import psycopg
 from psycopg.rows import dict_row
 from founding20 import build_mime
 from inbox import check_inbox
+from sent_archive import save_sent_copy
 from suppression import suppress, is_suppressed
 
 REQUIRED = ("practice_name", "email", "website", "source_url",
@@ -190,6 +191,7 @@ def send_approved():
                 continue
             msg = build_mime(p["contact_name"], p["personalization"])
             msg["To"] = p["email"]
+            msg["Date"] = formatdate(localtime=False, usegmt=True)
             # Reserve intent before SMTP, so uncertain outcomes cannot trigger a blind resend.
             with conn.cursor() as cur:
                 cur.execute("INSERT INTO activity(email,action,detail) VALUES (%s,'drafted',%s)",
@@ -205,9 +207,25 @@ def send_approved():
             except Exception:
                 # Leave drafted attempt. Exclude this prospect in future attempts until reconciliation.
                 raise
+            # Record SMTP acceptance before attempting IMAP archival; a
+            # failed archive MUST NEVER make this recipient eligible to resend.
             with conn.cursor() as cur:
-                cur.execute("INSERT INTO activity(email,action,detail) VALUES (%s,'sent',%s)",
-                            (p["email"], msg["Subject"]))
+                cur.execute("INSERT INTO activity(email,action,detail) VALUES (%s,'sent',%s) RETURNING id",
+                            (p["email"], "SMTP accepted; Sent copy not yet confirmed"))
+                activity_id = cur.fetchone()["id"]
+            conn.commit()
+            try:
+                save_sent_copy(msg)
+            except Exception as exc:
+                # No retry via SMTP; the activity is already marked sent.
+                raise RuntimeError(
+                    "SMTP accepted the email for " + p["email"] +
+                    ", but its Sent-folder copy could not be saved. "
+                    "No email will be retried automatically."
+                ) from exc
+            with conn.cursor() as cur:
+                cur.execute("UPDATE activity SET detail=%s WHERE id=%s",
+                            ("SMTP accepted; Namecheap IMAP Sent copy saved", activity_id))
             conn.commit()
             sent.append(p["email"])
     return sent
