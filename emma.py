@@ -41,11 +41,17 @@ No clinical advice, bookings, insurance verification, or payment by phone. Do no
 SMS_DIALOGUE = """
 The application supplies the text offer after recording a scheduling choice and the result after a send.
 Call send_demo_link only after a clear yes to the text offer, without speaking before the tool call.
-A yes to scheduling or choosing an option
-does not give permission to text. If the caller declines, say: Okay, I won't send a text.
+A yes to scheduling or choosing an option does not give permission to text.
+If the caller declines, call send_demo_link with consent false so the app can acknowledge it.
 If consent is unclear, repeat the same text consent question once. Do not ask any other questions.
-After the result or a refusal, allow the caller to end the call. If they speak again, answer only a
-question about the scheduling link or politely close the conversation. Do not restart intake.
+""".strip()
+
+CLOSE_QUESTION = "Is it okay if I end the call now?"
+CLOSE_DIALOGUE = """
+When the application asks whether it is okay to end the call, wait for an explicit yes or goodbye.
+Then call finish_demo_call without speaking first. If they say no or ask a question, answer briefly
+about their next step and ask again whether it is okay to end the call. Do not restart intake.
+Never use finish_demo_call in response to yes to the text offer or a scheduling choice.
 """.strip()
 
 NO_SMS_DIALOGUE = """
@@ -62,17 +68,17 @@ def voice_dialogue(texting):
     instructions = (f"The practice's display name is {json.dumps(practice)}. Use this exact name when "
                     "identifying the practice or telling the caller who a text is from. Refer to yourself "
                     "as Emma, the practice's automated scheduling assistant.\n\n"
-                    f"{INSTRUCTIONS}\n\n{SMS_DIALOGUE if texting else NO_SMS_DIALOGUE}")
+                    f"{INSTRUCTIONS}\n\n{SMS_DIALOGUE if texting else NO_SMS_DIALOGUE}\n\n{CLOSE_DIALOGUE}")
     return greeting, instructions
 
 
 def scheduling_reply(intent, recorded, texting):
     if not recorded:
-        return "I couldn't open that option right now. Thank you for calling."
+        return "I couldn't open that option right now."
     if intent == "staff":
-        return "I've noted that you'd like to reach the practice. Thank you for calling."
+        return "I've noted that you'd like to reach the practice."
     if not texting:
-        return "I can't send a scheduling link on this call. Thank you for calling."
+        return "I can't send a scheduling link on this call."
     introduction = (
         "New clients can review available counselors, their specialties, and the payment options they accept. "
         "I can text you a link so you can schedule at your convenience."
@@ -111,6 +117,12 @@ TEXT_TOOL = {
     "description": "Send one browser continuation link only after the caller explicitly consents to a text.",
     "parameters": {"type": "object", "properties": {"consent": {"type": "boolean"}},
                    "required": ["consent"], "additionalProperties": False},
+}
+
+FINISH_TOOL = {
+    "type": "function", "name": "finish_demo_call",
+    "description": "End the demo call only after the caller explicitly agrees to finish or says goodbye after the closing question.",
+    "parameters": {"type": "object", "properties": {}, "additionalProperties": False},
 }
 
 
@@ -191,6 +203,11 @@ async def forward_caller(phone, voice, playback):
             if playback["mark"] and playback.get("offer_mark") == playback["mark"]:
                 playback["text_offered"] = True
                 playback["offer_mark"] = None
+            if playback["mark"] and playback.get("close_mark") == playback["mark"]:
+                playback["close_asked"] = True
+                playback["close_mark"] = None
+            if playback["mark"] and playback.get("end_mark") == playback["mark"]:
+                return
             playback["mark"] = None
             playback["speaking"] = False
         if packet["event"] == "media" and not playback["speaking"]:
@@ -200,7 +217,7 @@ async def forward_caller(phone, voice, playback):
 async def forward_emma(client, phone, voice, stream_sid, call_sid, playback, texting):
     pending = {}
     script = None
-    offer_playing = False
+    script_purpose = None
     usage_recorded = False
     async for message in voice:
         if message.type != WSMsgType.TEXT:
@@ -228,7 +245,8 @@ async def forward_emma(client, phone, voice, stream_sid, call_sid, playback, tex
                 recorded = record_request(call_sid, intent)
                 pending[event["call_id"]] = {"recorded": recorded}
                 offers_text = recorded and texting and intent in {"new_client", "reschedule"}
-                script = (scheduling_reply(intent, recorded, texting), offers_text)
+                reply = scheduling_reply(intent, recorded, texting)
+                script = (reply, "offer") if offers_text else (f"{reply} {CLOSE_QUESTION}", "close")
             elif event.get("name") == TEXT_TOOL["name"]:
                 consent = arguments.get("consent")
                 if not playback.get("text_offered"):
@@ -237,23 +255,30 @@ async def forward_emma(client, phone, voice, stream_sid, call_sid, playback, tex
                 status = await send_demo_link(client, call_sid, consent)
                 status = "unknown" if status == "sending" else status
                 pending[event["call_id"]] = {"status": status}
-                script = (text_result_reply(status) if consent is True else "Okay, I won't send a text.", False)
+                reply = text_result_reply(status) if consent is True else "Okay, I won't send a text."
+                playback["text_offered"] = False
+                script = (f"{reply} {CLOSE_QUESTION}", "close")
+            elif event.get("name") == FINISH_TOOL["name"]:
+                permitted = playback.get("close_asked", False)
+                pending[event["call_id"]] = {"ending": permitted}
+                if permitted:
+                    script = (f"Thanks for calling {practice_name()}. Goodbye.", "end")
         elif kind == "response.done":
             if playback["needs_mark"]:
                 playback["needs_mark"] = False
                 playback["mark"] = secrets.token_hex(8)
-                if offer_playing:
-                    playback["offer_mark"] = playback["mark"]
+                if script_purpose:
+                    playback[f"{script_purpose}_mark"] = playback["mark"]
+                    script_purpose = None
                 await phone.send_json({"event": "mark", "streamSid": stream_sid,
                                        "mark": {"name": playback["mark"]}})
-            offer_playing = False
             if pending:
                 for tool_call, result in pending.items():
                     await voice.send_json({"type": "conversation.item.create", "item": {
                         "type": "function_call_output", "call_id": tool_call, "output": json.dumps(result)}})
                 pending.clear()
                 if script:
-                    reply, offer_playing = script
+                    reply, script_purpose = script
                     script = None
                     await speak_script(voice, reply)
         elif kind == "error":
@@ -275,7 +300,7 @@ async def connect_voice(client, phone, start):
                                 "turn_detection": {"type": "server_vad", "threshold": 0.65,
                                                    "interrupt_response": False, "silence_duration_ms": 850}},
                       "output": {"format": {"type": "audio/pcmu"}, "voice": "marin", "speed": 0.88}},
-            "tools": [TOOL, TEXT_TOOL] if texting else [TOOL], "max_output_tokens": 700,
+            "tools": [TOOL, TEXT_TOOL, FINISH_TOOL] if texting else [TOOL, FINISH_TOOL], "max_output_tokens": 700,
         }})
         playback = {"mark": None, "speaking": True, "needs_mark": False}
         await speak_script(voice, greeting)

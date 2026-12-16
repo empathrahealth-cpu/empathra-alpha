@@ -140,6 +140,9 @@ def initialize():
         phone_columns = {row["name"] for row in db.execute("PRAGMA table_info(phone_calls)")}
         if "caller_number" not in phone_columns:
             db.execute("ALTER TABLE phone_calls ADD COLUMN caller_number TEXT")
+        link_columns = {row["name"] for row in db.execute("PRAGMA table_info(appointment_links)")}
+        if "change_text_status" not in link_columns:
+            db.execute("ALTER TABLE appointment_links ADD COLUMN change_text_status TEXT")
 
 
 def slots():
@@ -323,28 +326,34 @@ class Handler(BaseHTTPRequestHandler):
         if agreed and getattr(self, "patient", False) and confirmation_sms.settings():
             db.execute("INSERT OR IGNORE INTO booking_texts(request_id, status) VALUES (?, 'pending')", (request_id,))
 
+    def patient_sms_settings(self, db, request_id):
+        call = db.execute(
+            """SELECT caller_number FROM phone_intake_links JOIN phone_calls USING (call_sid)
+               WHERE request_id = ?""", (request_id,)).fetchone()
+        return confirmation_sms.settings(call["caller_number"]) if call else None
+
     def dispatch_confirmation(self, request_id):
         token = secrets.token_urlsafe(32)
         with database() as db:
-            call = db.execute(
-                """SELECT caller_number FROM phone_intake_links JOIN phone_calls USING (call_sid)
-                   WHERE request_id = ?""", (request_id,)).fetchone()
-            config = confirmation_sms.settings(call["caller_number"]) if call else None
+            config = self.patient_sms_settings(db, request_id)
             if not config:
                 return
             claimed = db.execute(
                 """UPDATE booking_texts SET status = 'sending' WHERE request_id = ? AND status = 'pending'
-                   AND EXISTS(SELECT 1 FROM requests WHERE id = ? AND state = 'booked')""",
+                   AND EXISTS(SELECT 1 FROM requests WHERE id = ? AND state = 'booked' AND booked_at IS NOT NULL)""",
                 (request_id, request_id)).rowcount
             if claimed:
                 db.execute("INSERT INTO appointment_links(request_id, token_hash, expires) VALUES (?, ?, ?)",
                            (request_id, hashlib.sha256(token.encode()).hexdigest(), int(time.time()) + 14 * 86400))
         if claimed:
             with database() as db:
-                receipt = db.execute("SELECT receipt, amount_cents FROM demo_payments WHERE request_id = ?",
-                                     (request_id,)).fetchone()
+                booking = db.execute(
+                    """SELECT scenario, slot, receipt, amount_cents FROM requests LEFT JOIN demo_payments
+                       ON demo_payments.request_id = requests.id WHERE requests.id = ?""", (request_id,)).fetchone()
             link = f"{confirmation_sms.public_origin()}/reschedule/{token}"
-            status, sid, error_code = confirmation_sms.send(config, reschedule_url=link, receipt=receipt)
+            status, sid, error_code = confirmation_sms.send(
+                config, reschedule_url=link, receipt=booking if booking["receipt"] else None,
+                changed_time=display_slot(booking["slot"]) if booking["scenario"] == "existing" else None)
             with database() as db:
                 db.execute("UPDATE booking_texts SET status = ?, message_sid = ?, error_code = ? WHERE request_id = ?",
                            (status, sid, error_code, request_id))
@@ -1093,7 +1102,7 @@ class Handler(BaseHTTPRequestHandler):
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 f'<Response><Connect><Stream url="{esc(stream_url)}">'
                 f'<Parameter name="grant" value="{esc(grant)}"/></Stream></Connect>'
-                f'<Say>Thank you for calling {esc(practice_name())}.</Say><Hangup/></Response>',
+                '<Hangup/></Response>',
                 mime="text/xml; charset=utf-8",
             )
         return self.reply(
@@ -1128,11 +1137,12 @@ class Handler(BaseHTTPRequestHandler):
     def appointment_reschedule(self, token, data=None):
         path = f"/reschedule/{token}"
         token_hash = hashlib.sha256(token.encode()).hexdigest()
+        change = None
         with database() as db:
             if data is not None:
                 db.execute("BEGIN IMMEDIATE")
             row = db.execute(
-                """SELECT requests.*, appointment_links.reschedule_requested,
+                """SELECT requests.*, appointment_links.reschedule_requested, appointment_links.change_text_status,
                           EXISTS(SELECT 1 FROM nexhealth_bookings WHERE request_id = requests.id) AS external
                    FROM appointment_links JOIN requests ON requests.id = appointment_links.request_id
                    WHERE token_hash = ? AND expires > ? AND state = 'booked' AND booked_at IS NOT NULL""",
@@ -1144,16 +1154,23 @@ class Handler(BaseHTTPRequestHandler):
                     view="patient"), 404)
             body = (f'<p>{esc(PROVIDERS[row["provider"]][0])}</p>'
                     f'<p class="notice">Current appointment: {display_slot(row["slot"])}.</p>')
+            config = self.patient_sms_settings(db, row["id"])
+            text_consent = bool(config and data and data.get("confirm_sms") == ["yes"])
+            disclosure = (f'<p>{esc(practice_name())} can send one text to the number you called from. '
+                          'Message and data rates may apply. Reply STOP to opt out or HELP for help.</p>')
             if row["external"]:
-                if data is not None and data.get("action") == ["request"]:
+                if data is not None and data.get("action") == ["request"] and not row["reschedule_requested"]:
                     db.execute("""UPDATE appointment_links SET reschedule_requested = COALESCE(reschedule_requested, ?)
                                   WHERE request_id = ?""", (int(time.time()), row["id"]))
-                    return self.redirect(path)
+                    change = ("requested", row["slot"])
                 if row["reschedule_requested"]:
                     body += '<p role="status">The practice has your request. Your current appointment is still scheduled.</p>'
                 else:
                     body += '<p>The practice will help you find a new time for this appointment.</p>'
-                    body += form(path, "Request a change", field("action", "request"))
+                    if config:
+                        body += disclosure + form(path, "Request a change and text me",
+                                                  field("action", "request") + field("confirm_sms", "yes"))
+                    body += form(path, "Request a change", field("action", "request"), css="secondary" if config else "")
             else:
                 occupied = {booking["slot"] for booking in db.execute(
                     "SELECT slot FROM requests WHERE session = ? AND provider = ? AND state = 'booked'",
@@ -1163,8 +1180,9 @@ class Handler(BaseHTTPRequestHandler):
                     selected = data.get("slot", [""])[0]
                     if data.get("previous") == [row["slot"]] and selected in available:
                         db.execute("UPDATE requests SET slot = ? WHERE id = ?", (selected, row["id"]))
-                        return self.redirect(path + "?updated=1")
-                    body += '<p role="status">That time is no longer available. Choose another time below.</p>'
+                        change = ("updated", selected)
+                    else:
+                        body += '<p role="status">That time is no longer available. Choose another time below.</p>'
                 elif urlsplit(self.path).query == "updated=1":
                     body += '<p role="status">Your appointment time has been updated.</p>'
                 if available:
@@ -1173,10 +1191,36 @@ class Handler(BaseHTTPRequestHandler):
                         f'<span>{display_slot(slot)}</span></label>' for slot in available)
                     fields = (f'<fieldset class="slot-picker"><legend>Choose a new time · Eastern</legend>'
                               f'<div class="slot-grid">{options}</div></fieldset>' + field("previous", row["slot"]))
-                    body += form(path, "Save new appointment time", fields)
+                    if config:
+                        body += (f'<form method="post" action="{path}">' + fields + disclosure +
+                                 '<button name="confirm_sms" value="yes">Save new time and text me</button>'
+                                 '<button class="secondary" name="confirm_sms" value="no">Save without a text</button></form>')
+                    else:
+                        body += form(path, "Save new appointment time", fields)
                 else:
                     body += '<p>No other times are available. Contact the practice to change your appointment.</p>'
-            return self.reply(page("Reschedule appointment", card("Your demo appointment", body), view="patient"))
+            if change:
+                db.execute("UPDATE appointment_links SET change_text_status = ? WHERE request_id = ?",
+                           ("sending" if text_consent else None, row["id"]))
+        if change:
+            action, slot = change
+            if text_consent:
+                link = f"{confirmation_sms.public_origin()}{path}"
+                status, _, _ = confirmation_sms.send_reschedule(
+                    config, reschedule_url=link, changed_time=display_slot(slot), requested=action == "requested")
+                with database() as db:
+                    db.execute("""UPDATE appointment_links SET change_text_status = ?
+                                  WHERE request_id = ? AND change_text_status = 'sending' AND EXISTS(
+                                      SELECT 1 FROM requests WHERE id = ? AND slot = ?)""",
+                               (status, row["id"], row["id"], slot))
+            return self.redirect(path + ("?updated=1" if action == "updated" else ""))
+        text_status = {
+            "queued": "Your text is queued for delivery.", "delivered": "The carrier reported delivery of your text.",
+            "failed": "We couldn’t deliver your text.", "unknown": "We couldn’t verify that your text was sent.",
+        }.get(row["change_text_status"])
+        if text_status:
+            body += f'<p role="status">{text_status}</p>'
+        return self.reply(page("Reschedule appointment", card("Your demo appointment", body), view="patient"))
 
     def start_therapist_demo(self):
         token = secrets.token_urlsafe(32)

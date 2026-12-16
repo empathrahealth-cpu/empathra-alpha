@@ -92,13 +92,24 @@ def error_code(data):
     return code if type(code) is int else None
 
 
-def send(config, *, reschedule_url, receipt=None):
-    body = f"{practice_name()}: Your demo appointment is confirmed."
+def send(config, *, reschedule_url, receipt=None, changed_time=None):
+    body = (f"{practice_name()}: Your demo appointment moved to {changed_time}." if changed_time
+            else f"{practice_name()}: Your demo appointment is confirmed.")
     if receipt:
         amount = receipt["amount_cents"] / 100
         body += f' Test deposit ${amount:.2f}, receipt {receipt["receipt"]}. No money moved.'
     body += f" Reschedule: {reschedule_url} Reply STOP to opt out or HELP for help."
     return send_message(config, body)
+
+
+def send_reschedule(config, *, reschedule_url, changed_time, requested=False):
+    if requested:
+        return send_message(config, (
+            f"{practice_name()}: We received your request to change your demo appointment. "
+            f"Your current time is still {changed_time}. View request: {reschedule_url} "
+            "Reply STOP to opt out or HELP for help."
+        ))
+    return send(config, reschedule_url=reschedule_url, changed_time=changed_time)
 
 
 def send_therapist_alert(config, provider):
