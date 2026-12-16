@@ -294,6 +294,51 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+def initialize_research_batch():
+    """Idempotent one-time import of verified public research, never approved."""
+    if os.getenv("SDR_IMPORT_RESEARCH_BATCH_20261215", "false").lower() != "true":
+        return
+    if not os.getenv("DATABASE_URL") or psycopg is None:
+        print("Research import skipped: durable database unavailable", flush=True)
+        return
+    import pathlib
+    from postgres_sdr import validate
+    batch_id = "founding20-2026-12-15-v1"
+    try:
+        path = pathlib.Path(__file__).resolve().parent / "research" / "founding20_prospects_20261215.json"
+        items = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(items, list) or len(items) != 17:
+            raise ValueError("Unexpected research batch size")
+        items = [validate(row) for row in items]
+        if len({r["email"] for r in items}) != len(items):
+            raise ValueError("Duplicate research email")
+        with psycopg.connect(os.environ["DATABASE_URL"], connect_timeout=5) as conn:
+            # One transactional marker prevents re-seeding after an intentional deletion.
+            with conn.cursor() as cur:
+                cur.execute("""CREATE TABLE IF NOT EXISTS sdr_import_batches
+                    (batch_id TEXT PRIMARY KEY, imported_at TIMESTAMPTZ NOT NULL DEFAULT now())""")
+                cur.execute("SELECT 1 FROM sdr_import_batches WHERE batch_id=%s FOR UPDATE", (batch_id,))
+                if cur.fetchone():
+                    print("Founding 20 research batch already imported", flush=True)
+                    return
+                added = 0
+                for row in items:
+                    cur.execute("""INSERT INTO prospects
+                        (practice_name,email,website,source_url,contact_name,
+                         personalization,business_phone,county,approved,suppressed)
+                        VALUES (%s,%s,%s,%s,%s,%s,%s,%s,false,
+                                EXISTS(SELECT 1 FROM suppressions WHERE email=%s))
+                        ON CONFLICT (email) DO NOTHING""",
+                        tuple(row[k] for k in ("practice_name", "email", "website", "source_url",
+                            "contact_name", "personalization", "business_phone", "county"))
+                        + (row["email"],))
+                    added += cur.rowcount
+                cur.execute("INSERT INTO sdr_import_batches(batch_id) VALUES (%s)", (batch_id,))
+            print("Founding 20 research records added unapproved: " + str(added), flush=True)
+    except Exception:
+        print("Founding 20 research import FAILED; no records committed", flush=True)
+
+
 def startup_suppression_check():
     global PERSISTENCE_CHECK
     if os.getenv("SDR_VERIFY_PERSISTENCE", "false").lower() != "true":
@@ -315,5 +360,6 @@ def startup_suppression_check():
 
 if __name__ == "__main__":
     initialize_dev_schema()
+    initialize_research_batch()
     startup_suppression_check()
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
