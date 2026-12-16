@@ -16,7 +16,12 @@ def authorized_contact(conn, address):
         return True
     with conn.cursor() as cur:
         cur.execute("SELECT EXISTS(SELECT 1 FROM prospects WHERE lower(email)=%s)", (address,))
-        return bool(cur.fetchone()[0])
+        result = cur.fetchone()
+        if result is None:
+            raise RuntimeError("Contact authorization lookup returned no result")
+        if isinstance(result, dict):
+            return bool(next(iter(result.values())))
+        return bool(result[0])
 
 
 def process_sender(conn, address):
