@@ -222,11 +222,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.authenticated():
             self.reject_auth()
             return
-        # A state-changing request must come from the authenticated dashboard.
-        origin = self.headers.get("Origin", "")
-        if not valid_review_origin(origin):
-            self.reply(403, "text/plain; charset=utf-8", b"Invalid request origin")
-            return
+        # Render's proxies and embedded browsers can rewrite Origin. It is
+        # not reliable as an authorization source here. Every write instead
+        # requires HTTP Basic and an HMAC-SHA256 token bound to its action
+        # and the target email, verified inside process_action().
         if self.headers.get("Content-Type", "").split(";", 1)[0].lower() != "application/x-www-form-urlencoded":
             self.reply(415, "text/plain; charset=utf-8", b"Unsupported request format")
             return
