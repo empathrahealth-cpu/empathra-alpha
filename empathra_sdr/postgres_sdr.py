@@ -29,6 +29,18 @@ REQUIRED = ("practice_name", "email", "website", "source_url",
 ALLOWED_COUNTIES = {"gwinnett", "hall", "forsyth"}
 BASIC_EMAIL = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_\u0060{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 MAX_PER_RUN = 5
+# Human-addressed public business mailboxes from the initial research batch.
+# The first three have a named contact; the latter three only LOOK personal.
+# Never fall back to info@, admin@, support@, or other general inboxes.
+PERSON_MAILBOXES = (
+    "danfeldman@gentle-empathy.com",
+    "lisa@meyer-counseling.com",
+    "cindy@cscounselinggroup.com",
+    "julie@nestcounselors.com",
+    "rachel@refuelcounseling.com",
+    "lynn@chattpsych.net",
+)
+
 
 
 def connection():
@@ -122,7 +134,9 @@ def candidates(conn, limit=MAX_PER_RUN):
                          AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.email=lower(p.email))
                          AND NOT EXISTS(SELECT 1 FROM activity a
                            WHERE a.email=lower(p.email) AND a.action IN ('sent','drafted'))
-                       ORDER BY p.id LIMIT %s""", (limit,))
+                         AND lower(p.email) = ANY(%s)
+                       ORDER BY array_position(%s::text[], lower(p.email)), p.id
+                       LIMIT %s""", (list(PERSON_MAILBOXES), list(PERSON_MAILBOXES), limit,))
         return cur.fetchall()
 
 
@@ -131,6 +145,9 @@ def dry_run():
         rows = candidates(conn)
     return [
         {"practice_name": p["practice_name"], "email": p["email"],
+         "contact_name": p["contact_name"],
+         "mailbox_type": "named contact" if p["email"].lower() in PERSON_MAILBOXES[:3]
+                         else "person-style address; identity not confirmed",
          "subject": "A question about your practice"}
         for p in rows
     ]
