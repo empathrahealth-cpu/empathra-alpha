@@ -173,6 +173,22 @@ def branded_preview():
     return document
 
 
+def valid_review_origin(origin):
+    """Validate against known external HTTPS origins, never proxy Host headers.
+
+    Render terminates HTTPS upstream and may present the backend with a
+    different Host value. Each write also requires HTTP Basic and an
+    action-bound HMAC token, so do not relax that protection.
+    """
+    if not origin:
+        return True  # Non-browser clients still need credentials and action-bound CSRF.
+    allowed = {"https://empathra-sdr.onrender.com"}
+    configured = os.getenv("SDR_PUBLIC_ORIGIN", "").strip().rstrip("/")
+    if configured.startswith("https://") and urlsplit(configured).netloc and not urlsplit(configured).path:
+        allowed.add(configured)
+    return origin.rstrip("/") in allowed
+
+
 class Handler(BaseHTTPRequestHandler):
     def authenticated(self):
         secret = os.getenv("SDR_ADMIN_PASSWORD", "")
@@ -208,8 +224,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         # A state-changing request must come from the authenticated dashboard.
         origin = self.headers.get("Origin", "")
-        host = self.headers.get("Host", "")
-        if origin and origin not in ("https://" + host, "http://localhost:" + host.split(":")[-1]):
+        if not valid_review_origin(origin):
             self.reply(403, "text/plain; charset=utf-8", b"Invalid request origin")
             return
         if self.headers.get("Content-Type", "").split(";", 1)[0].lower() != "application/x-www-form-urlencoded":
