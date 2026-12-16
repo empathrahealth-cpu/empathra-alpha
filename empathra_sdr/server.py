@@ -11,7 +11,7 @@ import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, quote
-from review_queue import csrf_token, action_form, importer_form, parse_body, process_action, MAX_BODY
+from review_queue import csrf_token, action_form, importer_form, launch_form, parse_body, process_action, MAX_BODY
 
 PERSISTENCE_CHECK = 'Not tested'
 
@@ -146,15 +146,14 @@ footer{margin-top:24px;font-size:12px;color:#867795}
 <header><div class="brand"><small>EMPATHRA</small>SDR Command Center</div>
 <div class="pill">sales@empathra.ai · Founding 20</div></header>
 <div class="intro"><h1>Founding 20 pipeline</h1><p>Private recruitment dashboard for independent behavioral health practices.</p>
-<div class="pill">""" + html.escape(state) + """ · <span class="disabled">Outbound sending OFF</span></div></div>
+<div class="pill">""" + html.escape(state) + """ · <span class="disabled">""" + ("Manual launch enabled" if os.getenv("SEND_ENABLED", "false").lower() == "true" else "Outbound sending OFF") + """</span></div></div>
 <div class="grid">""" + stat_cards + """</div>""" + alert + """
 <section class="section"><h2>Recent prospects</h2>
 <p class="sub">Only verified, reviewed prospects will appear here. Never upload patient data.</p>
 <table><thead><tr><th>Practice</th><th>Public email</th><th>County</th><th>Research source</th><th>Status</th><th>Review action</th></tr></thead><tbody>""" +
 entries + """</tbody></table></section>""" + importer_form() + """
 <section class="section"><h2>Approved email creative</h2><p><a href="/preview/founding20">Preview the Founding 20 HTML email</a> (read-only; no email sent).</p></section><section class="section"><h2>Launch controls</h2>
-<p>Campaign delivery disabled. Secure mailbox verification, durable production database,
-suppression handling, approved recipients and compliant email footer must be tested before launch.</p></section>
+<p>Manual batch delivery only. A send requires explicit confirmation, approved and unsuppressed contacts, live inbox scanning, and sender credentials.</p>""" + (launch_form() if os.getenv("SEND_ENABLED", "false").lower() == "true" else '<p class="disabled">Outbound sending is disabled by configuration.</p>') + """</section>
 <footer>Empathra Health · Internal development dashboard · Do not use for patient information</footer>
 </main></body></html>""")
 
@@ -213,7 +212,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = urlsplit(self.path).path
-        if route not in ("/review/import", "/review/approve", "/review/suppress"):
+        if route not in ("/review/import", "/review/approve", "/review/suppress", "/review/send"):
             self.reply(404, "text/plain; charset=utf-8", b"Not found")
             return
         if not os.getenv("SDR_ADMIN_PASSWORD", ""):
