@@ -43,7 +43,14 @@ def is_suppressed(conn, address):
              WHERE lower(email)=%s AND suppressed=true
           )
         """, (address, address))
-        return bool(cur.fetchone()[0])
+        result = cur.fetchone()
+        # The dashboard uses psycopg's dict_row; startup integrity checks
+        # use tuple_row. Support both without weakening suppression.
+        if result is None:
+            raise RuntimeError("Suppression lookup returned no result")
+        if isinstance(result, dict):
+            return bool(next(iter(result.values())))
+        return bool(result[0])
 
 
 def is_send_allowed(conn, address, *, approved=False):
