@@ -71,12 +71,13 @@ def launch_form():
                 'for a first send.</p>')
     cards = "".join(
         '<li><strong>' + html.escape(row["practice_name"]) +
-        '</strong> · ' + html.escape(row["email"]) + '</li>'
+        '</strong> · ' + html.escape(row["email"]) +
+        ' <span class="sub">(' + html.escape(row.get("mailbox_type", "individual-address review")) + ')</span></li>'
         for row in preview
     )
     token = csrf_token("send")
     return (
-        '<p class="sub">Only these approved, unsuppressed contacts will be attempted. '
+        '<p class="sub">Only these approved, unsuppressed individual-style mailboxes will be attempted. Shared practice inboxes are excluded. '
         'Maximum five per day. The sending process checks replies before delivery. '
         'An attempted recipient will not be retried automatically.</p>'
         '<ol>' + cards + '</ol>'
