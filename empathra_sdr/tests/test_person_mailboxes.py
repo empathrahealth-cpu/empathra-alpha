@@ -27,9 +27,11 @@ class PersonMailboxTests(unittest.TestCase):
         self.assertIn("p.approved=true AND p.suppressed=false", query)
         self.assertIn("NOT EXISTS(SELECT 1 FROM suppressions", query)
         self.assertIn("NOT EXISTS(SELECT 1 FROM activity", query)
-        self.assertEqual(params[0], list(postgres_sdr.PERSON_MAILBOXES))
+        self.assertEqual(params[0], True)
         self.assertEqual(params[1], list(postgres_sdr.PERSON_MAILBOXES))
-        self.assertEqual(params[2], 5)
+        self.assertEqual(params[2], True)
+        self.assertEqual(params[3], list(postgres_sdr.PERSON_MAILBOXES))
+        self.assertEqual(params[4], 5)
 
     def test_top_three_are_known_named_contacts(self):
         self.assertEqual(postgres_sdr.PERSON_MAILBOXES[:3], (
