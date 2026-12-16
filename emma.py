@@ -345,37 +345,6 @@ async def media(request):
 
 
 
-# BEGIN TEMPORARY EMPATHRA MARIN NARRATION EXPORT (no external inputs or patient data).
-async def _empathra_marin_export(request):
-    import io
-    import zipfile
-    scripts = [
-        "Hi, I'm Emma. I help your practice make the first step into care feel a little easier.",
-        "When someone calls looking for support, I listen, answer questions, and help them move forward.",
-        "With their permission, I send a secure link so they can continue privately on their phone.",
-        "There, they can explore therapists, review payment options, and request an appointment.",
-        "Your team stays in control. The therapist receives a notification and reviews the request before approving it.",
-        "Once approved, the patient receives confirmation and a way to reschedule. I'm Emma, from Empathra. Patient access, built for behavioral health."
-    ]
-    output = io.BytesIO()
-    async with ClientSession(timeout=ClientTimeout(total=95)) as session:
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_STORED) as archive:
-            for i, script in enumerate(scripts):
-                payload = {
-                    "model": "gpt-4o-mini-tts", "voice": "marin", "input": script,
-                    "instructions": "You are Emma, a caring, calm, reassuring and conversational behavioral healthcare patient access assistant. Warm American accent, gentle energy, natural pauses, not a commercial voiceover.",
-                    "response_format": "mp3", "speed": 0.95
-                }
-                async with session.post("https://api.openai.com/v1/audio/speech",
-                    headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
-                    json=payload) as response:
-                    if response.status != 200:
-                        LOG.error("Temporary Marin generation status: %s", response.status)
-                        return web.Response(status=502, text="Marin speech generation unavailable")
-                    archive.writestr(f"marin_scene_{i+1}.mp3", await response.read())
-    return web.Response(body=output.getvalue(), content_type="application/zip", headers={"Cache-Control":"no-store"})
-# END TEMPORARY EMPATHRA MARIN NARRATION EXPORT.
-
 CLIENT = web.AppKey("client", ClientSession)
 
 
@@ -410,7 +379,6 @@ def create_app():
     app = web.Application(client_max_size=16 * 1024)
     app.cleanup_ctx.append(resources)
     app.on_cleanup.append(close_alpha)
-    app.router.add_get("/__empathra_demo_marin__/-FzR0AZyj9I9XjtpguGWCam2aogGY2_knuJ2kwMtZK0", _empathra_marin_export, allow_head=False)
     app.router.add_get("/twilio/media", media, allow_head=False)
     app.router.add_route("*", "/{path:.*}", proxy)
     return app
