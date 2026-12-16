@@ -1,31 +1,34 @@
-import os
-import sys
+"""The dashboard uses Basic authentication and action-bound HMAC, not proxy Origin."""
+import inspect
 import unittest
+
+import server
+import review_queue
 from unittest.mock import patch
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
-from server import valid_review_origin
 
+class ReviewSecurityTests(unittest.TestCase):
+    def test_proxy_origin_does_not_block_authenticated_post(self):
+        handler_code = inspect.getsource(server.Handler.do_POST)
+        self.assertNotIn("Invalid request origin", handler_code)
+        self.assertNotIn("valid_review_origin(", handler_code)
+        self.assertIn("self.authenticated()", handler_code)
+        self.assertIn("process_action(route, fields)", handler_code)
 
-class RenderReviewOriginTests(unittest.TestCase):
-    def test_public_render_origin_is_allowed(self):
-        self.assertTrue(valid_review_origin("https://empathra-sdr.onrender.com"))
+    def test_action_specific_token_protects_approval(self):
+        with patch.dict("os.environ", {"SDR_ADMIN_PASSWORD": "test-pass"}, clear=False):
+            token = review_queue.csrf_token("approve", "a@example.com")
+            self.assertTrue(review_queue.verify_csrf(token, "approve", "a@example.com"))
+            self.assertFalse(review_queue.verify_csrf(token, "suppress", "a@example.com"))
+            self.assertFalse(review_queue.verify_csrf(token, "approve", "b@example.com"))
 
-    def test_bad_origin_is_denied(self):
-        self.assertFalse(valid_review_origin("https://evil.example"))
-        self.assertFalse(valid_review_origin("https://empathra-sdr.onrender.com.evil.example"))
-        self.assertFalse(valid_review_origin("http://empathra-sdr.onrender.com"))
-        self.assertFalse(valid_review_origin("null"))
-
-    def test_custom_domain_must_be_explicit_and_https(self):
-        with patch.dict(os.environ, {"SDR_PUBLIC_ORIGIN": "https://sdr.empathra.ai"}):
-            self.assertTrue(valid_review_origin("https://sdr.empathra.ai"))
-            self.assertFalse(valid_review_origin("https://other.empathra.ai"))
-        with patch.dict(os.environ, {"SDR_PUBLIC_ORIGIN": "http://evil.example"}):
-            self.assertFalse(valid_review_origin("http://evil.example"))
-
-    def test_missing_origin_keeps_hmac_and_basic_controls(self):
-        self.assertTrue(valid_review_origin(""))
+    def test_unverified_manual_approval_rejected(self):
+        with patch.dict("os.environ", {"SDR_ADMIN_PASSWORD": "test-pass"}, clear=False):
+            token = review_queue.csrf_token("approve", "a@example.com")
+            with self.assertRaises(PermissionError):
+                review_queue.process_action("/review/approve", {
+                    "csrf": token, "email": "a@example.com",
+                })
 
 
 if __name__ == "__main__":
