@@ -387,4 +387,10 @@ if __name__ == "__main__":
     initialize_dev_schema()
     initialize_research_batch()
     startup_suppression_check()
+    if os.getenv("SDR_ONE_TIME_FULL_BATCH_20261216", "false").lower() == "true":
+        try:
+            from one_time_outreach import launch_once
+            print("SDR approved-remainder one-time campaign: " + launch_once(), flush=True)
+        except Exception:
+            print("SDR approved-remainder one-time campaign INTERRUPTED; no automatic retry", flush=True)
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
