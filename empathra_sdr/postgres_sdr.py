@@ -127,7 +127,7 @@ def set_approval(address):
     return True
 
 
-def candidates(conn, limit=MAX_PER_RUN):
+def candidates(conn, limit=MAX_PER_RUN, *, person_only=True):
     with conn.cursor() as cur:
         cur.execute("""SELECT p.*
                        FROM prospects p
@@ -135,9 +135,9 @@ def candidates(conn, limit=MAX_PER_RUN):
                          AND NOT EXISTS(SELECT 1 FROM suppressions s WHERE s.email=lower(p.email))
                          AND NOT EXISTS(SELECT 1 FROM activity a
                            WHERE a.email=lower(p.email) AND a.action IN ('sent','drafted'))
-                         AND lower(p.email) = ANY(%s)
-                       ORDER BY array_position(%s::text[], lower(p.email)), p.id
-                       LIMIT %s""", (list(PERSON_MAILBOXES), list(PERSON_MAILBOXES), limit,))
+                         AND (%s = false OR lower(p.email) = ANY(%s))
+                       ORDER BY CASE WHEN %s THEN array_position(%s::text[], lower(p.email)) ELSE p.id::integer END, p.id
+                       LIMIT %s""", (person_only, list(PERSON_MAILBOXES), person_only, list(PERSON_MAILBOXES), limit,))
         return cur.fetchall()
 
 
@@ -169,8 +169,15 @@ def require_send_configuration():
         raise RuntimeError("Durable PostgreSQL required")
 
 
-def send_approved():
+def send_approved(*, batch_limit=MAX_PER_RUN, person_only=True, explicit_launch=False):
     require_send_configuration()
+    if explicit_launch:
+        if os.getenv("SDR_ONE_TIME_FULL_BATCH_20261216", "false").lower() != "true":
+            raise RuntimeError("One-time batch not explicitly enabled")
+        if batch_limit < 1 or batch_limit > 20:
+            raise RuntimeError("One-time batch limit must be 1–20")
+    elif batch_limit != MAX_PER_RUN or not person_only:
+        raise RuntimeError("Expanded batch requires the one-time authorization gate")
     sent = []
     # Hold lock while selecting and sending to prevent duplicate concurrent invocations.
     with connection() as conn:
@@ -184,8 +191,13 @@ def send_approved():
                            AND created_at >= date_trunc('day', now() AT TIME ZONE 'America/New_York')
                                AT TIME ZONE 'America/New_York'""")
             already = cur.fetchone()["n"]
-        remaining = max(0, min(MAX_PER_RUN, int(os.getenv("DAILY_SEND_LIMIT", "5"))) - already)
-        rows = candidates(conn, remaining)
+        if explicit_launch:
+            # The user explicitly authorized the remaining approved campaign.
+            # Run once, capped at 20, instead of changing normal daily limits.
+            remaining = batch_limit
+        else:
+            remaining = max(0, min(MAX_PER_RUN, int(os.getenv("DAILY_SEND_LIMIT", "5"))) - already)
+        rows = candidates(conn, remaining, person_only=person_only)
         for p in rows:
             if is_suppressed(conn, p["email"]):
                 continue
