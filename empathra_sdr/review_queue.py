@@ -6,7 +6,7 @@ import json
 import os
 from urllib.parse import parse_qs
 
-from postgres_sdr import import_records, set_approval, connection
+from postgres_sdr import import_records, set_approval, connection, send_approved, dry_run
 from suppression import suppress
 
 MAX_BODY = 65536
@@ -63,6 +63,32 @@ def importer_form():
     )
 
 
+def launch_form():
+    """Manual one-click batch; never scheduled or sent on approval."""
+    preview = dry_run()
+    if not preview:
+        return ('<p class="sub">No approved, unsuppressed contacts are eligible '
+                'for a first send.</p>')
+    cards = "".join(
+        '<li><strong>' + html.escape(row["practice_name"]) +
+        '</strong> · ' + html.escape(row["email"]) + '</li>'
+        for row in preview
+    )
+    token = csrf_token("send")
+    return (
+        '<p class="sub">Only these approved, unsuppressed contacts will be attempted. '
+        'Maximum five per day. The sending process checks replies before delivery. '
+        'An attempted recipient will not be retried automatically.</p>'
+        '<ol>' + cards + '</ol>'
+        '<form method="post" action="/review/send">'
+        '<input type="hidden" name="csrf" value="' + token + '">'
+        '<label class="confirm"><input type="checkbox" name="confirmed" value="yes" required> '
+        'Send this first batch of no more than five business outreach emails</label>'
+        '<button type="submit" class="approve">Send first five approved emails</button>'
+        '</form>'
+    )
+
+
 def parse_body(payload):
     if len(payload) > MAX_BODY:
         raise ValueError("Request too large")
@@ -77,6 +103,13 @@ def parse_body(payload):
 
 
 def process_action(route, fields):
+    if route == "/review/send":
+        if not verify_csrf(fields.get("csrf"), "send"):
+            raise PermissionError("Invalid launch token")
+        if fields.get("confirmed") != "yes":
+            raise PermissionError("Explicit launch confirmation required")
+        sent = send_approved()
+        return "SMTP accepted " + str(len(sent)) + " approved outreach emails. Delivery and replies require follow-up verification."
     if route == "/review/import":
         if not verify_csrf(fields.get("csrf"), "import"):
             raise PermissionError("Invalid review token")
