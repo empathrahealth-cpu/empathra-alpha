@@ -1,7 +1,5 @@
-"""Private read-only SDR dashboard. Not a sending service.
-
-Protected using HTTP Basic authentication over Render's HTTPS frontend.
-No patient data. No prospect imports or mutation routes.
+"""Private SDR dashboard with manual review, recruitment tracking and launch controls.
+Protected by HTTP Basic authentication over HTTPS. No patient data.
 """
 import base64
 import binascii
@@ -13,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, quote
 from review_queue import csrf_token, action_form, importer_form, launch_form, parse_body, process_action, MAX_BODY
 from delivery_history import load_history, render_history
+import pipeline
 
 PERSISTENCE_CHECK = 'Not tested'
 
@@ -98,13 +97,20 @@ def page(message=""):
     except Exception:
         # Keep the authenticated dashboard available while data is temporarily down.
         delivery_html = '<p class="sub">Delivery history temporarily unavailable.</p>'
+    try:
+        pipeline_rows = pipeline.load_pipeline()
+        funnel = pipeline.counts(pipeline_rows)
+        values["demos"], values["founding"] = funnel["demos"], funnel["active"]
+        pipeline_html = pipeline.render_pipeline(pipeline_rows, csrf_token)
+    except Exception:
+        pipeline_html = '<section class="section"><h2>Acquisition pipeline</h2><p class="sub">Pipeline temporarily unavailable. Existing outreach controls are unchanged.</p></section>'
     stat_cards = "".join(
         '<div class="stat"><div class="label">' + html.escape(label) +
         '</div><strong>' + html.escape(str(values[key])) + '</strong></div>'
         for key, label in [
             ("prospects", "Prospects"), ("approved", "Approved contacts"),
             ("sent", "Emails sent"), ("replies", "Replies"),
-            ("demos", "Demos booked"), ("founding", "Founding practices")
+            ("demos", "Demo booked or later"), ("founding", "Active founding practices")
         ]
     )
     if rows:
@@ -146,6 +152,7 @@ a{color:#49389f}textarea{display:block;width:100%;font:13px/1.5 ui-monospace,mon
 button{border:0;border-radius:8px;padding:9px 12px;cursor:pointer;font-weight:700}
 .approve{background:#503c90;color:white}.danger{background:#fae8e8;color:#813c42}
 .notice{padding:16px;background:#f2eefd;border-radius:12px;margin:16px 0;overflow-wrap:anywhere}th,td{padding:14px;border-bottom:1px solid #eee8f5}th{color:#7b6d91;background:#fbf9ff}.empty{padding:26px;color:#867795;text-align:center}
+.pipeline-lead{border-bottom:1px solid #eee8f5;padding:14px 0}.pipeline-lead:target{background:#f4f0fa}.pipeline-lead summary{cursor:pointer;display:list-item}.stage,.suppressed{display:inline-block;border-radius:999px;padding:4px 10px;margin-left:10px;background:#efe6fa;color:#4f3383;font-size:12px}.suppressed{background:#fae8e8;color:#813c42}.pipeline-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;padding:12px 0 18px;align-items:end}.pipeline-form label{font-size:13px;font-weight:600;display:grid;gap:5px}.pipeline-form input,.pipeline-form select{width:100%;min-width:0;padding:8px;border:1px solid #ccc1e1;border-radius:8px;background:#fff;font:inherit}.call-list li{margin:10px 0}h3{font-size:16px;margin-top:24px}
 footer{margin-top:24px;font-size:12px;color:#867795}
 @media(max-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:27px}.stat strong{font-size:29px}}
 </style></head><body><main class="shell">
@@ -153,7 +160,7 @@ footer{margin-top:24px;font-size:12px;color:#867795}
 <div class="pill">sales@empathra.ai · Founding 20</div></header>
 <div class="intro"><h1>Founding 20 pipeline</h1><p>Private recruitment dashboard for independent behavioral health practices.</p>
 <div class="pill">""" + html.escape(state) + """ · <span class="disabled">""" + ("Manual launch enabled" if os.getenv("SEND_ENABLED", "false").lower() == "true" else "Outbound sending OFF") + """</span></div></div>
-<div class="grid">""" + stat_cards + """</div>""" + alert + """
+<div class="grid">""" + stat_cards + """</div>""" + alert + pipeline_html + """
 <section class="section"><h2>Recent prospects</h2>
 <p class="sub">Only verified, reviewed prospects will appear here. Never upload patient data.</p>
 <table><thead><tr><th>Practice</th><th>Public email</th><th>County</th><th>Research source</th><th>Status</th><th>Review action</th></tr></thead><tbody>""" +
@@ -224,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = urlsplit(self.path).path
-        if route not in ("/review/import", "/review/approve", "/review/suppress", "/review/send"):
+        if route not in ("/review/import", "/review/approve", "/review/suppress", "/review/send", "/review/pipeline"):
             self.reply(404, "text/plain; charset=utf-8", b"Not found")
             return
         if not os.getenv("SDR_ADMIN_PASSWORD", ""):
@@ -245,7 +252,14 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > MAX_BODY:
                 raise ValueError("Request too large")
             fields = parse_body(self.rfile.read(size))
-            message = process_action(route, fields)
+            if route == "/review/pipeline":
+                from review_queue import verify_csrf
+                address = fields.get("email", "").strip().lower()
+                if not verify_csrf(fields.get("csrf"), "pipeline", address):
+                    raise PermissionError("Invalid pipeline verification token")
+                message = pipeline.save(fields)
+            else:
+                message = process_action(route, fields)
         except PermissionError:
             self.reply(403, "text/plain; charset=utf-8", b"Review verification failed")
             return
@@ -387,10 +401,13 @@ if __name__ == "__main__":
     initialize_dev_schema()
     initialize_research_batch()
     startup_suppression_check()
-    if os.getenv("SDR_ONE_TIME_FULL_BATCH_20261216", "false").lower() == "true":
-        try:
-            from one_time_outreach import launch_once
-            print("SDR approved-remainder one-time campaign: " + launch_once(), flush=True)
-        except Exception:
-            print("SDR approved-remainder one-time campaign INTERRUPTED; no automatic retry", flush=True)
+    try:
+        pipeline.initialize()
+        # Verify the live read query and authenticated page fragment without modifying records.
+        pipeline.render_pipeline(pipeline.load_pipeline(), csrf_token)
+        print("Acquisition pipeline schema and dashboard read check PASS", flush=True)
+    except Exception:
+        print("Acquisition pipeline schema unavailable; existing dashboard preserved", flush=True)
+    # The historical one-time campaign is retired; restarts never send email.
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
+
