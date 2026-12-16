@@ -33,7 +33,7 @@ def save_sent_copy(message, imap_factory=imaplib.IMAP4_SSL):
             for line in folders
         ):
             raise RuntimeError("Expected IMAP Sent folder not found")
-        status, _ = client.append("Sent", r"(\\Seen)", when, raw)
+        status, _ = client.append("Sent", r"(\Seen)", when, raw)
         if status != "OK":
             raise RuntimeError("IMAP Sent archival was rejected")
     return True
