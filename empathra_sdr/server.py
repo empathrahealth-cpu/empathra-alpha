@@ -12,6 +12,7 @@ from urllib.parse import urlsplit, quote
 from review_queue import csrf_token, action_form, importer_form, launch_form, parse_body, process_action, MAX_BODY
 from delivery_history import load_history, render_history
 import pipeline
+import partner_pipeline
 
 PERSISTENCE_CHECK = 'Not tested'
 
@@ -157,7 +158,7 @@ footer{margin-top:24px;font-size:12px;color:#867795}
 @media(max-width:700px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}h1{font-size:27px}.stat strong{font-size:29px}}
 </style></head><body><main class="shell">
 <header><div class="brand"><small>EMPATHRA</small>SDR Command Center</div>
-<div class="pill">sales@empathra.ai · Founding 20</div></header>
+<div class="pill"><a href="/partnerships">Strategic partnerships →</a> · Founding 20</div></header>
 <div class="intro"><h1>Founding 20 pipeline</h1><p>Private recruitment dashboard for independent behavioral health practices.</p>
 <div class="pill">""" + html.escape(state) + """ · <span class="disabled">""" + ("Manual launch enabled" if os.getenv("SEND_ENABLED", "false").lower() == "true" else "Outbound sending OFF") + """</span></div></div>
 <div class="grid">""" + stat_cards + """</div>""" + alert + pipeline_html + """
@@ -231,7 +232,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         route = urlsplit(self.path).path
-        if route not in ("/review/import", "/review/approve", "/review/suppress", "/review/send", "/review/pipeline"):
+        if route not in ("/review/import", "/review/approve", "/review/suppress", "/review/send", "/review/pipeline", "/review/partner", "/review/partner-add"):
             self.reply(404, "text/plain; charset=utf-8", b"Not found")
             return
         if not os.getenv("SDR_ADMIN_PASSWORD", ""):
@@ -252,7 +253,14 @@ class Handler(BaseHTTPRequestHandler):
             if size < 0 or size > MAX_BODY:
                 raise ValueError("Request too large")
             fields = parse_body(self.rfile.read(size))
-            if route == "/review/pipeline":
+            if route in ("/review/partner", "/review/partner-add"):
+                from review_queue import verify_csrf
+                action = "partner" if route == "/review/partner" else "partner-add"
+                record = fields.get("partner_id","") if action == "partner" else ""
+                if not verify_csrf(fields.get("csrf"), action, record):
+                    raise PermissionError("Invalid partner verification token")
+                message = partner_pipeline.save(fields) if action == "partner" else partner_pipeline.add(fields)
+            elif route == "/review/pipeline":
                 from review_queue import verify_csrf
                 address = fields.get("email", "").strip().lower()
                 if not verify_csrf(fields.get("csrf"), "pipeline", address):
@@ -272,7 +280,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(503, "text/plain; charset=utf-8", b"Review action unavailable")
             return
         self.send_response(303)
-        self.send_header("Location", "/?message=" + quote(message))
+        self.send_header("Location", ("/partnerships" if route in ("/review/partner", "/review/partner-add") else "/") + "?message=" + quote(message))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", "0")
         self.end_headers()
@@ -283,7 +291,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(200, "application/json",
                        json.dumps({"ok": True, "component": "empathra-sdr"}).encode())
             return
-        if route not in ("/", "/preview/founding20"):
+        if route not in ("/", "/preview/founding20", "/partnerships"):
             self.reply(404, "application/json", b'{"error":"not_found"}')
             return
         secret = os.getenv("SDR_ADMIN_PASSWORD", "")
@@ -315,6 +323,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         from urllib.parse import parse_qs
         message = parse_qs(urlsplit(self.path).query).get("message", [""])[0][:200]
+        if route == "/partnerships":
+            try:
+                self.reply(200, "text/html; charset=utf-8", partner_pipeline.render(partner_pipeline.load(), csrf_token, message).encode("utf-8"))
+            except Exception:
+                self.reply(503, "text/plain; charset=utf-8", b"Partnership pipeline temporarily unavailable")
+            return
         self.reply(200, "text/html; charset=utf-8", page(message).encode("utf-8"))
 
     def reply(self, status, mime, payload):
@@ -408,6 +422,13 @@ if __name__ == "__main__":
         print("Acquisition pipeline schema and dashboard read check PASS", flush=True)
     except Exception:
         print("Acquisition pipeline schema unavailable; existing dashboard preserved", flush=True)
+    try:
+        partner_pipeline.initialize()
+        partner_rows = partner_pipeline.load()
+        partner_pipeline.render(partner_rows, csrf_token)
+        print("Partnership pipeline database and dashboard read check PASS; "+str(len(partner_rows))+" records", flush=True)
+    except Exception:
+        print("Partnership pipeline unavailable; existing dashboard preserved", flush=True)
     # The historical one-time campaign is retired; restarts never send email.
     ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "10000"))), Handler).serve_forever()
 
